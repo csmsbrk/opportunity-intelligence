@@ -12,7 +12,7 @@
     {
       "binding": "DB",
       "database_name": "opportunity-intelligence-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "52e06bfc-6c8d-48db-af89-6ff8e9ef921d",
       "migrations_dir": "migrations"
     }
   ],
