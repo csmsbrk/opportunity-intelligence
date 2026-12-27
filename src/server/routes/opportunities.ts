@@ -739,3 +739,28 @@ export async function handleOpportunityVerify(
     score
   });
 }
+
+export async function handleGlobalHistory(
+  request: Request,
+  db: D1Database,
+  url: URL
+): Promise<Response> {
+  if (request.method !== "GET") {
+    throw new HttpError(405, "Method not allowed");
+  }
+  const { limit, offset } = parsePagination(url);
+  const rows = await db
+    .prepare(
+      `SELECT
+        h.*,
+        o.title AS opportunity_title
+       FROM opportunity_history h
+       JOIN opportunities o ON o.id = h.opportunity_id
+       ORDER BY h.changed_at DESC
+       LIMIT ? OFFSET ?`
+    )
+    .bind(limit, offset)
+    .all<OpportunityHistory & { opportunity_title: string }>();
+
+  return json({ items: rows.results ?? [], limit, offset });
+}

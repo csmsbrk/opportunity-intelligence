@@ -3,6 +3,7 @@ import { errorResponse, HttpError, json } from "./server/http";
 import { handleRunDiscovery, handleSeedSources } from "./server/routes/discovery";
 import {
   handleEvidenceItem,
+  handleGlobalHistory,
   handleOpportunitiesCollection,
   handleOpportunityEvidence,
   handleOpportunityHistory,
@@ -106,6 +107,10 @@ async function routeApi(request: Request, env: Env, url: URL): Promise<Response>
 
   if (path === "/api/stats") {
     return handleStats(request, env.DB);
+  }
+
+  if (path === "/api/history") {
+    return handleGlobalHistory(request, env.DB, url);
   }
 
   if (path === "/api/discovery/run") {

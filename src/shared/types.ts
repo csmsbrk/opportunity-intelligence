@@ -140,3 +140,79 @@ export interface OpportunityHistory {
   change_reason: string | null;
   changed_at: string;
 }
+
+export interface GlobalHistoryItem extends OpportunityHistory {
+  opportunity_title: string;
+}
+
+export interface ScoreBreakdown {
+  total: number;
+  eligible: boolean;
+  verificationScore: number;
+  prizeScore: number;
+  skillScore: number;
+  practicalityScore: number;
+  organiserScore: number;
+  matchedSkills: string[];
+  missingRequirements: string[];
+  exclusionReasons: string[];
+  estimatedWinProbability: number | null;
+  explanation: string;
+}
+
+export interface EnrichedOpportunity extends Opportunity {
+  organiser_name: string | null;
+  organiser_legitimacy?: LegitimacyStatus | null;
+  evidence_count: number;
+  score: ScoreBreakdown;
+}
+
+export interface StatsSummary {
+  total_opportunities: number;
+  confirmed: number;
+  conditional: number;
+  unverified: number;
+  excluded: number;
+  expired: number;
+  free_to_enter: number;
+  philippines_eligible: number;
+  closing_soon: number;
+  active_sources: number;
+  total_organisers: number;
+  total_evidence: number;
+}
+
+export interface HealthStatus {
+  status: "ok" | "degraded";
+  service: string;
+  databaseConfigured: boolean;
+  databaseReachable: boolean;
+  schemaReady: boolean;
+  missingTables?: string[];
+  counts?: Record<string, number>;
+  error?: string;
+}
+
+export interface SourceRunSummary {
+  sourceId: string;
+  sourceName: string;
+  sourceType: string;
+  status: "ok" | "error";
+  fetched: number;
+  created: number;
+  updated: number;
+  excluded: number;
+  error?: string;
+}
+
+export interface DiscoveryRunSummary {
+  startedAt: string;
+  completedAt: string;
+  sourcesChecked: number;
+  totalFetched: number;
+  totalCreated: number;
+  totalUpdated: number;
+  totalExcluded: number;
+  expiredFlagged: number;
+  sources: SourceRunSummary[];
+}
