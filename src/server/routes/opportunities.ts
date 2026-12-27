@@ -27,9 +27,12 @@ import {
   requireHttpUrl,
   requireString
 } from "../http";
+import { scoreOpportunity } from "../engine/scorer";
+import { evaluateOpportunityVerification } from "../engine/verifier";
 
 interface OpportunityListRow extends Opportunity {
   organiser_name: string | null;
+  organiser_legitimacy: Organiser["legitimacy_status"] | null;
   evidence_count: number;
 }
 
@@ -160,6 +163,7 @@ export async function handleOpportunitiesCollection(
         `SELECT
           o.*,
           org.name AS organiser_name,
+          org.legitimacy_status AS organiser_legitimacy,
           (SELECT COUNT(*) FROM evidence e WHERE e.opportunity_id = o.id) AS evidence_count
          FROM opportunities o
          LEFT JOIN organisers org ON org.id = o.organiser_id
@@ -186,8 +190,21 @@ export async function handleOpportunitiesCollection(
       .bind(...bindings)
       .first<{ total: number }>();
 
+    const enriched = (rows.results ?? []).map((row) => ({
+      ...row,
+      score: scoreOpportunity(
+        row,
+        row.organiser_legitimacy ? { legitimacy_status: row.organiser_legitimacy } : null,
+        row.evidence_count
+      )
+    }));
+
+    if (url.searchParams.get("sort") === "score") {
+      enriched.sort((a, b) => b.score.total - a.score.total);
+    }
+
     return json({
-      items: rows.results ?? [],
+      items: enriched,
       total: totalRow?.total ?? 0,
       limit,
       offset
@@ -340,11 +357,15 @@ export async function handleOpportunityItem(
         .all<OpportunityHistory>()
     ]);
 
+    const evidence = evidenceRows.results ?? [];
+    const score = scoreOpportunity(existing, organiser, evidence.length);
+
     return json({
       item: existing,
       organiser,
-      evidence: evidenceRows.results ?? [],
-      history: historyRows.results ?? []
+      evidence,
+      history: historyRows.results ?? [],
+      score
     });
   }
 
@@ -621,4 +642,100 @@ export async function handleOpportunityHistory(
     .all<OpportunityHistory>();
 
   return json({ items: rows.results ?? [] });
+}
+
+export async function handleOpportunityVerify(
+  request: Request,
+  db: D1Database,
+  opportunityId: string
+): Promise<Response> {
+  if (request.method !== "POST") {
+    throw new HttpError(405, "Method not allowed");
+  }
+
+  const existing = await db
+    .prepare("SELECT * FROM opportunities WHERE id = ?")
+    .bind(opportunityId)
+    .first<Opportunity>();
+
+  if (!existing) {
+    throw new HttpError(404, "Opportunity not found");
+  }
+
+  const [organiser, evidenceRows] = await Promise.all([
+    existing.organiser_id
+      ? db
+          .prepare("SELECT * FROM organisers WHERE id = ?")
+          .bind(existing.organiser_id)
+          .first<Organiser>()
+      : Promise.resolve(null),
+    db
+      .prepare("SELECT * FROM evidence WHERE opportunity_id = ? ORDER BY checked_at DESC")
+      .bind(opportunityId)
+      .all<Evidence>()
+  ]);
+
+  const evidence = evidenceRows.results ?? [];
+  const verification = evaluateOpportunityVerification(existing, organiser, evidence);
+  const exclusionReason =
+    verification.exclusionReasons.length > 0
+      ? verification.exclusionReasons.join("; ")
+      : null;
+  const statusChanged = verification.recommendedStatus !== existing.verification_status;
+
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE opportunities
+         SET philippines_eligibility = ?,
+             remote_status = ?,
+             verification_status = ?,
+             exclusion_reason = ?,
+             last_verified_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = ?`
+      )
+      .bind(
+        verification.philippinesEligibility,
+        verification.remoteStatus,
+        verification.recommendedStatus,
+        exclusionReason,
+        opportunityId
+      )
+  ];
+
+  if (statusChanged) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO opportunity_history (id, opportunity_id, previous_status, new_status, change_reason)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .bind(
+          newId(),
+          opportunityId,
+          existing.verification_status,
+          verification.recommendedStatus,
+          exclusionReason
+            ? `Automated verification excluded: ${exclusionReason}`
+            : `Automated verification set status to ${verification.recommendedStatus}`
+        )
+    );
+  }
+
+  await db.batch(statements);
+
+  const updated = await db
+    .prepare("SELECT * FROM opportunities WHERE id = ?")
+    .bind(opportunityId)
+    .first<Opportunity>();
+
+  const score = updated ? scoreOpportunity(updated, organiser, evidence.length) : null;
+
+  return json({
+    item: updated,
+    statusChanged,
+    verification,
+    score
+  });
 }

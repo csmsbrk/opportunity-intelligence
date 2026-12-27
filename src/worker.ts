@@ -1,10 +1,13 @@
+import { runDiscoveryCycle } from "./server/engine/discovery";
 import { errorResponse, HttpError, json } from "./server/http";
+import { handleRunDiscovery, handleSeedSources } from "./server/routes/discovery";
 import {
   handleEvidenceItem,
   handleOpportunitiesCollection,
   handleOpportunityEvidence,
   handleOpportunityHistory,
-  handleOpportunityItem
+  handleOpportunityItem,
+  handleOpportunityVerify
 } from "./server/routes/opportunities";
 import { handleOrganiserItem, handleOrganisersCollection } from "./server/routes/organisers";
 import { handleSourceItem, handleSourcesCollection } from "./server/routes/sources";
@@ -105,6 +108,14 @@ async function routeApi(request: Request, env: Env, url: URL): Promise<Response>
     return handleStats(request, env.DB);
   }
 
+  if (path === "/api/discovery/run") {
+    return handleRunDiscovery(request, env.DB);
+  }
+
+  if (path === "/api/sources/seed") {
+    return handleSeedSources(request, env.DB);
+  }
+
   if (path === "/api/organisers") {
     return handleOrganisersCollection(request, env.DB, url);
   }
@@ -125,6 +136,11 @@ async function routeApi(request: Request, env: Env, url: URL): Promise<Response>
 
   if (path === "/api/opportunities") {
     return handleOpportunitiesCollection(request, env.DB, url);
+  }
+
+  const oppVerifyMatch = path.match(/^\/api\/opportunities\/([^/]+)\/verify$/);
+  if (oppVerifyMatch) {
+    return handleOpportunityVerify(request, env.DB, decodeURIComponent(oppVerifyMatch[1]));
   }
 
   const oppEvidenceMatch = path.match(/^\/api\/opportunities\/([^/]+)\/evidence$/);
@@ -171,7 +187,8 @@ export default {
     return env.ASSETS.fetch(request);
   },
 
-  async scheduled(_event: ScheduledController, _env: Env, _ctx: ExecutionContext) {
-    // Discovery jobs will be added in Phase 3 & Phase 7.
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    if (!env.DB) return;
+    ctx.waitUntil(runDiscoveryCycle(env.DB));
   }
 };
