@@ -1,5 +1,7 @@
+import { generateAgentBriefing } from "./server/engine/ai-agent";
 import { runDiscoveryCycle } from "./server/engine/discovery";
 import { errorResponse, HttpError, json } from "./server/http";
+import { handleAgentBriefing, handleAgentResearch } from "./server/routes/agent";
 import { handleRunDiscovery, handleSeedSources } from "./server/routes/discovery";
 import {
   handleEvidenceItem,
@@ -17,6 +19,7 @@ import { handleStats } from "./server/routes/stats";
 interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
+  AI?: Ai;
 }
 
 const EXPECTED_TABLES = [
@@ -71,6 +74,7 @@ async function handleHealth(env: Env): Promise<Response> {
         databaseConfigured: true,
         databaseReachable: true,
         schemaReady,
+        aiConfigured: Boolean(env.AI),
         missingTables,
         counts
       },
@@ -84,6 +88,7 @@ async function handleHealth(env: Env): Promise<Response> {
         databaseConfigured: true,
         databaseReachable: false,
         schemaReady: false,
+        aiConfigured: Boolean(env.AI),
         error: err instanceof Error ? err.message : "Database check failed"
       },
       503
@@ -111,6 +116,14 @@ async function routeApi(request: Request, env: Env, url: URL): Promise<Response>
 
   if (path === "/api/history") {
     return handleGlobalHistory(request, env.DB, url);
+  }
+
+  if (path === "/api/agent/research") {
+    return handleAgentResearch(request, env.DB, env.AI);
+  }
+
+  if (path === "/api/agent/briefing") {
+    return handleAgentBriefing(request, env.DB, env.AI, url);
   }
 
   if (path === "/api/discovery/run") {
@@ -194,6 +207,13 @@ export default {
 
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
     if (!env.DB) return;
-    ctx.waitUntil(runDiscoveryCycle(env.DB));
+    ctx.waitUntil(
+      (async () => {
+        await runDiscoveryCycle(env.DB);
+        if (env.AI) {
+          await generateAgentBriefing(env.DB, env.AI, { maxAnalyze: 3, limit: 10 });
+        }
+      })()
+    );
   }
 };
