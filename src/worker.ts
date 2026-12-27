@@ -1,13 +1,19 @@
+import { errorResponse, HttpError, json } from "./server/http";
+import {
+  handleEvidenceItem,
+  handleOpportunitiesCollection,
+  handleOpportunityEvidence,
+  handleOpportunityHistory,
+  handleOpportunityItem
+} from "./server/routes/opportunities";
+import { handleOrganiserItem, handleOrganisersCollection } from "./server/routes/organisers";
+import { handleSourceItem, handleSourcesCollection } from "./server/routes/sources";
+import { handleStats } from "./server/routes/stats";
+
 interface Env {
   DB: D1Database;
   ASSETS: Fetcher;
 }
-
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" }
-  });
 
 const EXPECTED_TABLES = [
   "organisers",
@@ -17,82 +23,155 @@ const EXPECTED_TABLES = [
   "opportunity_history"
 ] as const;
 
+async function handleHealth(env: Env): Promise<Response> {
+  const databaseConfigured = Boolean(env.DB);
+  if (!databaseConfigured) {
+    return json(
+      {
+        status: "degraded",
+        service: "opportunity-intelligence",
+        databaseConfigured: false,
+        databaseReachable: false,
+        schemaReady: false
+      },
+      503
+    );
+  }
+
+  try {
+    const tableRows = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).all<{ name: string }>();
+
+    const existingTables = new Set((tableRows.results ?? []).map((row) => row.name));
+    const missingTables = EXPECTED_TABLES.filter((table) => !existingTables.has(table));
+    const schemaReady = missingTables.length === 0;
+
+    let counts: Record<string, number> | undefined;
+    if (schemaReady) {
+      const countRow = await env.DB.prepare(
+        `SELECT
+          (SELECT COUNT(*) FROM organisers) AS organisers,
+          (SELECT COUNT(*) FROM opportunities) AS opportunities,
+          (SELECT COUNT(*) FROM evidence) AS evidence,
+          (SELECT COUNT(*) FROM discovery_sources) AS discovery_sources,
+          (SELECT COUNT(*) FROM opportunity_history) AS opportunity_history`
+      ).first<Record<string, number>>();
+      counts = countRow ?? undefined;
+    }
+
+    return json(
+      {
+        status: schemaReady ? "ok" : "degraded",
+        service: "opportunity-intelligence",
+        databaseConfigured: true,
+        databaseReachable: true,
+        schemaReady,
+        missingTables,
+        counts
+      },
+      schemaReady ? 200 : 503
+    );
+  } catch (err) {
+    return json(
+      {
+        status: "degraded",
+        service: "opportunity-intelligence",
+        databaseConfigured: true,
+        databaseReachable: false,
+        schemaReady: false,
+        error: err instanceof Error ? err.message : "Database check failed"
+      },
+      503
+    );
+  }
+}
+
+async function routeApi(request: Request, env: Env, url: URL): Promise<Response> {
+  const path = url.pathname.replace(/\/+$/, "");
+
+  if (path === "/api/health") {
+    if (request.method !== "GET") {
+      throw new HttpError(405, "Method not allowed");
+    }
+    return handleHealth(env);
+  }
+
+  if (!env.DB) {
+    throw new HttpError(503, "Database binding is not configured");
+  }
+
+  if (path === "/api/stats") {
+    return handleStats(request, env.DB);
+  }
+
+  if (path === "/api/organisers") {
+    return handleOrganisersCollection(request, env.DB, url);
+  }
+
+  const organiserMatch = path.match(/^\/api\/organisers\/([^/]+)$/);
+  if (organiserMatch) {
+    return handleOrganiserItem(request, env.DB, decodeURIComponent(organiserMatch[1]));
+  }
+
+  if (path === "/api/sources") {
+    return handleSourcesCollection(request, env.DB, url);
+  }
+
+  const sourceMatch = path.match(/^\/api\/sources\/([^/]+)$/);
+  if (sourceMatch) {
+    return handleSourceItem(request, env.DB, decodeURIComponent(sourceMatch[1]));
+  }
+
+  if (path === "/api/opportunities") {
+    return handleOpportunitiesCollection(request, env.DB, url);
+  }
+
+  const oppEvidenceMatch = path.match(/^\/api\/opportunities\/([^/]+)\/evidence$/);
+  if (oppEvidenceMatch) {
+    return handleOpportunityEvidence(request, env.DB, decodeURIComponent(oppEvidenceMatch[1]));
+  }
+
+  const oppHistoryMatch = path.match(/^\/api\/opportunities\/([^/]+)\/history$/);
+  if (oppHistoryMatch) {
+    return handleOpportunityHistory(request, env.DB, decodeURIComponent(oppHistoryMatch[1]));
+  }
+
+  const oppMatch = path.match(/^\/api\/opportunities\/([^/]+)$/);
+  if (oppMatch) {
+    return handleOpportunityItem(request, env.DB, decodeURIComponent(oppMatch[1]));
+  }
+
+  const evidenceMatch = path.match(/^\/api\/evidence\/([^/]+)$/);
+  if (evidenceMatch) {
+    return handleEvidenceItem(request, env.DB, decodeURIComponent(evidenceMatch[1]));
+  }
+
+  return errorResponse(404, "Not found");
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname === "/api/health") {
-      const databaseConfigured = Boolean(env.DB);
-      if (!databaseConfigured) {
-        return json(
-          {
-            status: "degraded",
-            service: "opportunity-intelligence",
-            databaseConfigured: false,
-            databaseReachable: false,
-            schemaReady: false
-          },
-          503
-        );
-      }
-
-      try {
-        const tableRows = await env.DB.prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).all<{ name: string }>();
-
-        const existingTables = new Set((tableRows.results ?? []).map((row) => row.name));
-        const missingTables = EXPECTED_TABLES.filter((table) => !existingTables.has(table));
-        const schemaReady = missingTables.length === 0;
-
-        let counts: Record<string, number> | undefined;
-        if (schemaReady) {
-          const countRow = await env.DB.prepare(
-            `SELECT
-              (SELECT COUNT(*) FROM organisers) AS organisers,
-              (SELECT COUNT(*) FROM opportunities) AS opportunities,
-              (SELECT COUNT(*) FROM evidence) AS evidence,
-              (SELECT COUNT(*) FROM discovery_sources) AS discovery_sources,
-              (SELECT COUNT(*) FROM opportunity_history) AS opportunity_history`
-          ).first<Record<string, number>>();
-          counts = countRow ?? undefined;
-        }
-
-        return json(
-          {
-            status: schemaReady ? "ok" : "degraded",
-            service: "opportunity-intelligence",
-            databaseConfigured: true,
-            databaseReachable: true,
-            schemaReady,
-            missingTables,
-            counts
-          },
-          schemaReady ? 200 : 503
-        );
-      } catch (err) {
-        return json(
-          {
-            status: "degraded",
-            service: "opportunity-intelligence",
-            databaseConfigured: true,
-            databaseReachable: false,
-            schemaReady: false,
-            error: err instanceof Error ? err.message : "Database check failed"
-          },
-          503
-        );
-      }
-    }
-
     if (url.pathname.startsWith("/api/")) {
-      return json({ error: "Not found" }, 404);
+      try {
+        return await routeApi(request, env, url);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return errorResponse(err.status, err.message, err.details);
+        }
+        return errorResponse(
+          500,
+          err instanceof Error ? err.message : "Internal server error"
+        );
+      }
     }
 
     return env.ASSETS.fetch(request);
   },
 
   async scheduled(_event: ScheduledController, _env: Env, _ctx: ExecutionContext) {
-    // Discovery jobs will be added after the source and verification model is implemented.
+    // Discovery jobs will be added in Phase 3 & Phase 7.
   }
 };
