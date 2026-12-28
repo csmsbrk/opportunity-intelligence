@@ -1,5 +1,50 @@
-import type { Opportunity, Organiser } from "../../shared/types";
-import { evaluateOpportunityVerification, type VerificationOptions } from "./verifier";
+import type { Evidence, Opportunity, Organiser } from "../../shared/types";
+import {
+  evaluateOpportunityVerification,
+  type VerificationOptions,
+  type VerificationResult
+} from "./verifier";
+
+export type EvidenceSummary = Pick<Evidence, "claim" | "evidence_text" | "confidence">;
+
+const EVIDENCE_BATCH_SIZE = 50;
+
+export async function loadEvidenceMapByOpportunityIds(
+  db: D1Database,
+  opportunityIds: string[]
+): Promise<Map<string, EvidenceSummary[]>> {
+  const map = new Map<string, EvidenceSummary[]>();
+  const uniqueIds = Array.from(new Set(opportunityIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return map;
+  }
+
+  for (let i = 0; i < uniqueIds.length; i += EVIDENCE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + EVIDENCE_BATCH_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db
+      .prepare(
+        `SELECT opportunity_id, claim, evidence_text, confidence
+         FROM evidence
+         WHERE opportunity_id IN (${placeholders})
+         ORDER BY checked_at DESC`
+      )
+      .bind(...chunk)
+      .all<EvidenceSummary & { opportunity_id: string }>();
+
+    for (const row of rows.results ?? []) {
+      const list = map.get(row.opportunity_id) ?? [];
+      list.push({
+        claim: row.claim,
+        evidence_text: row.evidence_text,
+        confidence: row.confidence
+      });
+      map.set(row.opportunity_id, list);
+    }
+  }
+
+  return map;
+}
 
 export interface ScoreBreakdown {
   total: number;
@@ -50,17 +95,19 @@ export function detectMatchedSkills(text: string): string[] {
 export function scoreOpportunity(
   opportunity: Opportunity,
   organiser?: Pick<Organiser, "legitimacy_status"> | null,
-  evidenceCount = 0,
+  evidence: EvidenceSummary[] = [],
   nowMs: number = Date.now(),
-  options?: VerificationOptions
+  options?: VerificationOptions & { verification?: VerificationResult }
 ): ScoreBreakdown {
-  const verification = evaluateOpportunityVerification(
-    opportunity,
-    organiser,
-    [],
-    nowMs,
-    options
-  );
+  const verification =
+    options?.verification ??
+    evaluateOpportunityVerification(
+      opportunity,
+      organiser,
+      evidence,
+      nowMs,
+      options
+    );
 
   const skillText = [
     opportunity.title,
@@ -154,7 +201,7 @@ export function scoreOpportunity(
     if (daysLeft >= 2 && daysLeft <= 45) practicalityScore += 5;
     else if (daysLeft > 45) practicalityScore += 3;
     else if (daysLeft > 0) practicalityScore += 1;
-  } else if (evidenceCount > 0) {
+  } else if (evidence.length > 0) {
     practicalityScore += 2;
   }
 

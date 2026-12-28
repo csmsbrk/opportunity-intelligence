@@ -20,7 +20,13 @@ import {
   type OpportunityRegionMeta
 } from "../routes/preferences";
 import { classifyCategory } from "./discovery";
-import { detectMatchedSkills, scoreOpportunity, type ScoreBreakdown } from "./scorer";
+import {
+  detectMatchedSkills,
+  loadEvidenceMapByOpportunityIds,
+  scoreOpportunity,
+  type EvidenceSummary,
+  type ScoreBreakdown
+} from "./scorer";
 import { evaluateOpportunityVerification, type VerificationResult } from "./verifier";
 
 const USER_AGENT = "OpportunityIntelligenceAgent/0.1 (+remote-multi-region-monitor)";
@@ -471,11 +477,29 @@ export async function researchOpportunityWithAgent(
       }
     : existingRegionMeta;
 
+  const newEvidence: EvidenceSummary[] = [];
+  if (extracted?.region_evidence_quote) {
+    newEvidence.push({
+      claim: `Region eligibility (${extracted.region_scope}): eligible=[${extracted.eligible_countries.join(", ")}] excluded=[${extracted.excluded_countries.join(", ")}]`,
+      evidence_text: extracted.region_evidence_quote,
+      confidence: "medium"
+    });
+  }
+  if (extracted?.remote_evidence_quote) {
+    newEvidence.push({
+      claim: `Remote participation: ${extracted.remote_status}`,
+      evidence_text: extracted.remote_evidence_quote,
+      confidence: "medium"
+    });
+  }
+
+  const combinedEvidence: EvidenceSummary[] = [...existingEvidence, ...newEvidence];
+  const nowMs = Date.now();
   const verification = evaluateOpportunityVerification(
     candidateFields,
     organiser,
-    existingEvidence,
-    Date.now(),
+    combinedEvidence,
+    nowMs,
     { targetCountries, regionMeta: nextRegionMeta }
   );
 
@@ -666,8 +690,8 @@ export async function researchOpportunityWithAgent(
   const score = scoreOpportunity(
     updated,
     organiser,
-    existingEvidence.length + evidenceAdded,
-    Date.now(),
+    combinedEvidence,
+    nowMs,
     { targetCountries, regionMeta: nextRegionMeta }
   );
 
@@ -755,8 +779,7 @@ export async function generateAgentBriefing(
       .prepare(
         `SELECT
           o.*,
-          org.legitimacy_status AS organiser_legitimacy,
-          (SELECT COUNT(*) FROM evidence e WHERE e.opportunity_id = o.id) AS evidence_count
+          org.legitimacy_status AS organiser_legitimacy
          FROM opportunities o
          LEFT JOIN organisers org ON org.id = o.organiser_id
          WHERE o.verification_status IN ('confirmed', 'conditional', 'unverified')
@@ -765,20 +788,26 @@ export async function generateAgentBriefing(
       .all<
         Opportunity & {
           organiser_legitimacy: Organiser["legitimacy_status"] | null;
-          evidence_count: number;
         }
       >(),
     getOpportunityRegionsMap(db)
   ]);
 
-  const scored = (rows.results ?? [])
+  const candidateRows = rows.results ?? [];
+  const evidenceMap = await loadEvidenceMapByOpportunityIds(
+    db,
+    candidateRows.map((row) => row.id)
+  );
+  const nowMs = Date.now();
+
+  const scored = candidateRows
     .map((row) => ({
       row,
       score: scoreOpportunity(
         row,
         row.organiser_legitimacy ? { legitimacy_status: row.organiser_legitimacy } : null,
-        row.evidence_count,
-        Date.now(),
+        evidenceMap.get(row.id) ?? [],
+        nowMs,
         { targetCountries, regionMeta: regionsMap.get(row.id) ?? null }
       )
     }))

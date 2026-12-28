@@ -74,9 +74,16 @@ describe("P0-4 unknown entry cost and wagering handling", () => {
       additional_wagering_required: null
     });
 
-    const freeScore = scoreOpportunity(verifiedFree, null, 1);
-    const unknownCostScore = scoreOpportunity(unknownCost, null, 1);
-    const unknownWageringScore = scoreOpportunity(unknownWagering, null, 1);
+    const sampleEvidence = [
+      {
+        claim: "Official rules checked",
+        evidence_text: "Open globally online.",
+        confidence: "high" as const
+      }
+    ];
+    const freeScore = scoreOpportunity(verifiedFree, null, sampleEvidence);
+    const unknownCostScore = scoreOpportunity(unknownCost, null, sampleEvidence);
+    const unknownWageringScore = scoreOpportunity(unknownWagering, null, sampleEvidence);
 
     assert.equal(freeScore.practicalityScore - unknownCostScore.practicalityScore, 5);
     assert.equal(freeScore.practicalityScore - unknownWageringScore.practicalityScore, 5);

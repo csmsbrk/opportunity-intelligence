@@ -28,7 +28,7 @@ import {
   requireHttpUrl,
   requireString
 } from "../http";
-import { scoreOpportunity } from "../engine/scorer";
+import { loadEvidenceMapByOpportunityIds, scoreOpportunity } from "../engine/scorer";
 import {
   evaluateOpportunityVerification,
   type VerificationResult
@@ -212,19 +212,25 @@ export async function handleOpportunitiesCollection(
       .bind(...bindings)
       .first<{ total: number }>();
 
-    const [prefs, regionsMap] = await Promise.all([
+    const listRows = rows.results ?? [];
+    const [prefs, regionsMap, evidenceMap] = await Promise.all([
       getUserPreferences(db),
-      getOpportunityRegionsMap(db)
+      getOpportunityRegionsMap(db),
+      loadEvidenceMapByOpportunityIds(
+        db,
+        listRows.map((row) => row.id)
+      )
     ]);
     const targetCountries = parseCountriesQueryParam(url, prefs.targetCountries);
+    const nowMs = Date.now();
 
-    const enriched = (rows.results ?? []).map((row) => ({
+    const enriched = listRows.map((row) => ({
       ...row,
       score: scoreOpportunity(
         row,
         row.organiser_legitimacy ? { legitimacy_status: row.organiser_legitimacy } : null,
-        row.evidence_count,
-        Date.now(),
+        evidenceMap.get(row.id) ?? [],
+        nowMs,
         { targetCountries, regionMeta: regionsMap.get(row.id) ?? null }
       )
     }));
@@ -387,7 +393,8 @@ export async function handleOpportunityItem(
   }
 
   if (request.method === "GET") {
-    const [organiser, evidenceRows, historyRows] = await Promise.all([
+    const url = new URL(request.url);
+    const [organiser, evidenceRows, historyRows, prefs, regionsMap] = await Promise.all([
       existing.organiser_id
         ? db
             .prepare("SELECT * FROM organisers WHERE id = ?")
@@ -401,11 +408,17 @@ export async function handleOpportunityItem(
       db
         .prepare("SELECT * FROM opportunity_history WHERE opportunity_id = ? ORDER BY changed_at DESC")
         .bind(id)
-        .all<OpportunityHistory>()
+        .all<OpportunityHistory>(),
+      getUserPreferences(db),
+      getOpportunityRegionsMap(db)
     ]);
 
     const evidence = evidenceRows.results ?? [];
-    const score = scoreOpportunity(existing, organiser, evidence.length);
+    const targetCountries = parseCountriesQueryParam(url, prefs.targetCountries);
+    const score = scoreOpportunity(existing, organiser, evidence, Date.now(), {
+      targetCountries,
+      regionMeta: regionsMap.get(id) ?? null
+    });
 
     return json({
       item: existing,
@@ -916,10 +929,18 @@ export async function handleOpportunityVerify(
   ]);
 
   const evidence = evidenceRows.results ?? [];
-  const verification = evaluateOpportunityVerification(existing, organiser, evidence, Date.now(), {
+  const nowMs = Date.now();
+  const verificationOptions = {
     targetCountries: prefs.targetCountries,
     regionMeta: regionsMap.get(opportunityId) ?? null
-  });
+  };
+  const verification = evaluateOpportunityVerification(
+    existing,
+    organiser,
+    evidence,
+    nowMs,
+    verificationOptions
+  );
   const exclusionReason =
     verification.exclusionReasons.length > 0
       ? verification.exclusionReasons.join("; ")
@@ -973,7 +994,9 @@ export async function handleOpportunityVerify(
     .bind(opportunityId)
     .first<Opportunity>();
 
-  const score = updated ? scoreOpportunity(updated, organiser, evidence.length) : null;
+  const score = updated
+    ? scoreOpportunity(updated, organiser, evidence, nowMs, verificationOptions)
+    : null;
 
   return json({
     item: updated,
