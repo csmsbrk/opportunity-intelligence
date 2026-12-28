@@ -12,6 +12,7 @@ import type {
   RewardType
 } from "../../shared/types";
 import { newId } from "../http";
+import { safeFetchText } from "../safe-fetch";
 import {
   getOpportunityRegionsMap,
   getUserPreferences,
@@ -90,23 +91,18 @@ async function fetchPageText(url: string): Promise<{
   title: string | null;
   finalUrl: string;
 }> {
-  const res = await fetch(url, {
-    headers: {
-      "user-agent": USER_AGENT,
-      accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8"
-    },
-    redirect: "follow",
-    signal: AbortSignal.timeout(10000)
+  const result = await safeFetchText(url, {
+    userAgent: USER_AGENT,
+    accept: "text/html,application/xhtml+xml,text/plain;q=0.9",
+    allowedContentTypes: ["text/html", "application/xhtml+xml", "text/plain"],
+    maxBytes: 512 * 1024,
+    maxRedirects: 3,
+    timeoutMs: 10_000
   });
 
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} while fetching ${url}`);
-  }
-
-  const html = await res.text();
-  const title = extractTitleFromHtml(html);
-  const text = stripHtmlToText(html).slice(0, 10000);
-  return { text, title, finalUrl: res.url || url };
+  const title = extractTitleFromHtml(result.text);
+  const text = stripHtmlToText(result.text).slice(0, 10000);
+  return { text, title, finalUrl: result.finalUrl };
 }
 
 function sanitizePhEligibility(val: unknown): PhilippinesEligibility {

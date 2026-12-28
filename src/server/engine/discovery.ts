@@ -6,6 +6,7 @@ import type {
   RewardType
 } from "../../shared/types";
 import { newId } from "../http";
+import { getAllowedHostsForSourceType, safeFetchText } from "../safe-fetch";
 import { detectMatchedSkills } from "./scorer";
 import { evaluateOpportunityVerification } from "./verifier";
 
@@ -221,14 +222,16 @@ interface DevpostHackathon {
 }
 
 async function fetchDevpostSource(sourceUrl: string): Promise<DiscoveredCandidate[]> {
-  const res = await fetch(sourceUrl, {
-    headers: { "user-agent": USER_AGENT, accept: "application/json" },
-    signal: AbortSignal.timeout(10000)
+  const { text } = await safeFetchText(sourceUrl, {
+    userAgent: USER_AGENT,
+    accept: "application/json",
+    allowedContentTypes: ["application/json"],
+    allowedHosts: getAllowedHostsForSourceType("devpost_api"),
+    maxBytes: 512 * 1024,
+    maxRedirects: 3,
+    timeoutMs: 10_000
   });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from Devpost API`);
-  }
-  const data = (await res.json()) as { hackathons?: DevpostHackathon[] };
+  const data = JSON.parse(text) as { hackathons?: DevpostHackathon[] };
   const list = data.hackathons ?? [];
 
   const candidates: DiscoveredCandidate[] = [];
@@ -279,17 +282,16 @@ interface GitHubRepo {
 }
 
 async function fetchGitHubSource(sourceUrl: string): Promise<DiscoveredCandidate[]> {
-  const res = await fetch(sourceUrl, {
-    headers: {
-      "user-agent": USER_AGENT,
-      accept: "application/vnd.github+json"
-    },
-    signal: AbortSignal.timeout(10000)
+  const { text } = await safeFetchText(sourceUrl, {
+    userAgent: USER_AGENT,
+    accept: "application/vnd.github+json",
+    allowedContentTypes: ["application/json"],
+    allowedHosts: getAllowedHostsForSourceType("github_api"),
+    maxBytes: 512 * 1024,
+    maxRedirects: 3,
+    timeoutMs: 10_000
   });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from GitHub API`);
-  }
-  const data = (await res.json()) as { items?: GitHubRepo[] };
+  const data = JSON.parse(text) as { items?: GitHubRepo[] };
   const repos = data.items ?? [];
 
   const candidates: DiscoveredCandidate[] = [];
@@ -324,14 +326,19 @@ async function fetchGitHubSource(sourceUrl: string): Promise<DiscoveredCandidate
 }
 
 async function fetchRssSource(sourceUrl: string): Promise<DiscoveredCandidate[]> {
-  const res = await fetch(sourceUrl, {
-    headers: { "user-agent": USER_AGENT, accept: "application/rss+xml, application/xml, text/xml" },
-    signal: AbortSignal.timeout(10000)
+  const { text: xml } = await safeFetchText(sourceUrl, {
+    userAgent: USER_AGENT,
+    accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
+    allowedContentTypes: [
+      "application/rss+xml",
+      "application/atom+xml",
+      "application/xml",
+      "text/xml"
+    ],
+    maxBytes: 512 * 1024,
+    maxRedirects: 3,
+    timeoutMs: 10_000
   });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} from RSS feed`);
-  }
-  const xml = await res.text();
   const entries = parseFeedXml(xml);
 
   return entries.slice(0, 25).map((entry) => {

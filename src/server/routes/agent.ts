@@ -4,11 +4,11 @@ import { runDiscoveryCycle } from "../engine/discovery";
 import {
   HttpError,
   json,
-  optionalHttpUrl,
   optionalNumber,
   optionalString,
   parseJsonBody
 } from "../http";
+import { assertSafeExternalUrl } from "../safe-fetch";
 import { getUserPreferences, parseCountriesQueryParam } from "./preferences";
 
 export async function handleAgentResearch(
@@ -22,7 +22,8 @@ export async function handleAgentResearch(
 
   const body = await parseJsonBody(request);
   const opportunityId = optionalString(body, "opportunityId", 128) ?? undefined;
-  const url = optionalHttpUrl(body, "url") ?? undefined;
+  const rawUrl = optionalString(body, "url", 2048) ?? undefined;
+  const url = rawUrl ? assertSafeExternalUrl(rawUrl, { fieldName: "url" }).toString() : undefined;
 
   let countries: string[] | undefined;
   if (Array.isArray(body.countries) && body.countries.every((v) => typeof v === "string")) {
@@ -41,11 +42,15 @@ export async function handleAgentResearch(
     });
     return json({ research: result });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Agent research failed";
-    if (message.includes("not found")) {
-      throw new HttpError(404, message);
+    if (err instanceof HttpError) {
+      throw err;
     }
-    throw new HttpError(500, message);
+    const message = err instanceof Error ? err.message : "";
+    if (message.includes("not found")) {
+      throw new HttpError(404, "Opportunity not found");
+    }
+    console.error("Agent research failed:", err);
+    throw new HttpError(500, "Agent research failed");
   }
 }
 

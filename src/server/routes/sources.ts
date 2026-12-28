@@ -4,14 +4,13 @@ import {
   json,
   newId,
   optionalFlag,
-  optionalHttpUrl,
   optionalIsoDate,
   optionalString,
   parseJsonBody,
   parsePagination,
-  requireHttpUrl,
   requireString
 } from "../http";
+import { assertSafeSourceUrl } from "../safe-fetch";
 
 export async function handleSourcesCollection(
   request: Request,
@@ -65,8 +64,9 @@ export async function handleSourcesCollection(
     const body = await parseJsonBody(request);
     const id = newId();
     const name = requireString(body, "name", 200);
-    const source_url = requireHttpUrl(body, "source_url");
     const source_type = requireString(body, "source_type", 64);
+    const rawSourceUrl = requireString(body, "source_url", 2048);
+    const source_url = assertSafeSourceUrl(rawSourceUrl, source_type, "source_url").toString();
     const enabled = optionalFlag(body, "enabled") ?? 1;
 
     const duplicate = await db
@@ -122,30 +122,34 @@ export async function handleSourceItem(
     const updates: string[] = [];
     const bindings: unknown[] = [];
 
+    const nextSourceType =
+      "source_type" in body ? requireString(body, "source_type", 64) : existing.source_type;
+    const rawNextUrl =
+      "source_url" in body ? requireString(body, "source_url", 2048) : existing.source_url;
+
     if ("name" in body) {
       updates.push("name = ?");
       bindings.push(requireString(body, "name", 200));
     }
-    if ("source_url" in body) {
-      const nextUrl = optionalHttpUrl(body, "source_url");
-      if (!nextUrl) {
-        throw new HttpError(400, "Field 'source_url' must be a valid http(s) URL");
-      }
-      if (nextUrl !== existing.source_url) {
-        const duplicate = await db
-          .prepare("SELECT id FROM discovery_sources WHERE source_url = ? AND id != ?")
-          .bind(nextUrl, id)
-          .first<{ id: string }>();
-        if (duplicate) {
-          throw new HttpError(409, "A discovery source with this source_url already exists");
+    if ("source_url" in body || "source_type" in body) {
+      const validatedUrl = assertSafeSourceUrl(rawNextUrl, nextSourceType, "source_url").toString();
+      if ("source_url" in body) {
+        if (validatedUrl !== existing.source_url) {
+          const duplicate = await db
+            .prepare("SELECT id FROM discovery_sources WHERE source_url = ? AND id != ?")
+            .bind(validatedUrl, id)
+            .first<{ id: string }>();
+          if (duplicate) {
+            throw new HttpError(409, "A discovery source with this source_url already exists");
+          }
         }
+        updates.push("source_url = ?");
+        bindings.push(validatedUrl);
       }
-      updates.push("source_url = ?");
-      bindings.push(nextUrl);
-    }
-    if ("source_type" in body) {
-      updates.push("source_type = ?");
-      bindings.push(requireString(body, "source_type", 64));
+      if ("source_type" in body) {
+        updates.push("source_type = ?");
+        bindings.push(nextSourceType);
+      }
     }
     if ("enabled" in body) {
       const enabled = optionalFlag(body, "enabled");
