@@ -149,10 +149,47 @@ export async function handleOrganiserItem(
 
     updates.push("updated_at = CURRENT_TIMESTAMP");
 
-    await db
-      .prepare(`UPDATE organisers SET ${updates.join(", ")} WHERE id = ?`)
-      .bind(...bindings, id)
-      .run();
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(`UPDATE organisers SET ${updates.join(", ")} WHERE id = ?`)
+        .bind(...bindings, id)
+    ];
+
+    if (body.legitimacy_status === "excluded" && existing.legitimacy_status !== "excluded") {
+      const linkedRows = await db
+        .prepare(
+          `SELECT id, verification_status
+           FROM opportunities
+           WHERE organiser_id = ?
+             AND verification_status NOT IN ('excluded', 'expired')`
+        )
+        .bind(id)
+        .all<{ id: string; verification_status: string }>();
+
+      for (const opp of linkedRows.results ?? []) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE opportunities
+               SET verification_status = 'excluded',
+                   exclusion_reason = 'Organiser is marked as excluded',
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?`
+            )
+            .bind(opp.id)
+        );
+        statements.push(
+          db
+            .prepare(
+              `INSERT INTO opportunity_history (id, opportunity_id, previous_status, new_status, change_reason)
+               VALUES (?, ?, ?, 'excluded', 'Organiser marked as excluded')`
+            )
+            .bind(newId(), opp.id, opp.verification_status)
+        );
+      }
+    }
+
+    await db.batch(statements);
 
     const updated = await db
       .prepare("SELECT * FROM organisers WHERE id = ?")

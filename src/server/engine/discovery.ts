@@ -1,11 +1,14 @@
 import type {
   DiscoverySource,
+  Evidence,
   Opportunity,
   OpportunityCategory,
+  Organiser,
   RemoteStatus,
   RewardType
 } from "../../shared/types";
 import { newId } from "../http";
+import { getOpportunityRegionsMap, getUserPreferences } from "../routes/preferences";
 import { getAllowedHostsForSourceType, safeFetchText } from "../safe-fetch";
 import { detectMatchedSkills } from "./scorer";
 import { evaluateOpportunityVerification } from "./verifier";
@@ -484,9 +487,13 @@ export async function runDiscoveryCycle(db: D1Database): Promise<DiscoveryRunSum
     await seedDefaultSources(db);
   }
 
-  const enabledRows = await db
-    .prepare("SELECT * FROM discovery_sources WHERE enabled = 1 ORDER BY created_at ASC")
-    .all<DiscoverySource>();
+  const [enabledRows, prefs, regionsMap] = await Promise.all([
+    db
+      .prepare("SELECT * FROM discovery_sources WHERE enabled = 1 ORDER BY created_at ASC")
+      .all<DiscoverySource>(),
+    getUserPreferences(db),
+    getOpportunityRegionsMap(db)
+  ]);
 
   const sources = enabledRows.results ?? [];
   const sourceSummaries: SourceRunSummary[] = [];
@@ -525,17 +532,37 @@ export async function runDiscoveryCycle(db: D1Database): Promise<DiscoveryRunSum
           .first<Opportunity>();
 
         if (existing) {
-          const verification = evaluateOpportunityVerification({
-            ...existing,
-            title: candidate.title || existing.title,
-            description: candidate.description ?? existing.description,
-            registration_deadline: candidate.registrationDeadline ?? existing.registration_deadline
-          });
+          const [organiser, evidenceRows] = await Promise.all([
+            existing.organiser_id
+              ? db
+                  .prepare("SELECT * FROM organisers WHERE id = ?")
+                  .bind(existing.organiser_id)
+                  .first<Organiser>()
+              : Promise.resolve(null),
+            db
+              .prepare("SELECT * FROM evidence WHERE opportunity_id = ? ORDER BY checked_at DESC")
+              .bind(existing.id)
+              .all<Evidence>()
+          ]);
 
-          const nextStatus =
-            existing.verification_status === "confirmed" && verification.hardGatePassed
-              ? "confirmed"
-              : verification.recommendedStatus;
+          const verification = evaluateOpportunityVerification(
+            {
+              ...existing,
+              title: candidate.title || existing.title,
+              description: candidate.description ?? existing.description,
+              registration_deadline:
+                candidate.registrationDeadline ?? existing.registration_deadline
+            },
+            organiser,
+            evidenceRows.results ?? [],
+            Date.now(),
+            {
+              targetCountries: prefs.targetCountries,
+              regionMeta: regionsMap.get(existing.id) ?? null
+            }
+          );
+
+          const nextStatus = verification.recommendedStatus;
 
           const statusChanged = nextStatus !== existing.verification_status;
           const statements: D1PreparedStatement[] = [
@@ -601,20 +628,26 @@ export async function runDiscoveryCycle(db: D1Database): Promise<DiscoveryRunSum
           candidate.organiserUrl
         );
 
-        const verification = evaluateOpportunityVerification({
-          title: candidate.title,
-          description: candidate.description,
-          rules_url: candidate.rulesUrl,
-          entry_cost_amount: 0,
-          additional_wagering_required: 0,
-          philippines_eligibility: "unknown",
-          remote_status: candidate.remoteStatus,
-          all_stages_remote_verified: 0,
-          remote_payout_verified: 0,
-          registration_deadline: candidate.registrationDeadline,
-          withdrawal_conditions: null,
-          payment_method: null
-        });
+        const verification = evaluateOpportunityVerification(
+          {
+            title: candidate.title,
+            description: candidate.description,
+            rules_url: candidate.rulesUrl,
+            entry_cost_amount: 0,
+            additional_wagering_required: 0,
+            philippines_eligibility: "unknown",
+            remote_status: candidate.remoteStatus,
+            all_stages_remote_verified: 0,
+            remote_payout_verified: 0,
+            registration_deadline: candidate.registrationDeadline,
+            withdrawal_conditions: null,
+            payment_method: null
+          },
+          null,
+          [],
+          Date.now(),
+          { targetCountries: prefs.targetCountries }
+        );
 
         const oppId = newId();
         const exclusionReason =

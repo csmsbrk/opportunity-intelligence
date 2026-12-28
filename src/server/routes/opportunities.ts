@@ -28,7 +28,10 @@ import {
   requireString
 } from "../http";
 import { scoreOpportunity } from "../engine/scorer";
-import { evaluateOpportunityVerification } from "../engine/verifier";
+import {
+  evaluateOpportunityVerification,
+  type VerificationResult
+} from "../engine/verifier";
 import {
   getOpportunityRegionsMap,
   getUserPreferences,
@@ -41,53 +44,66 @@ interface OpportunityListRow extends Opportunity {
   evidence_count: number;
 }
 
-function assertConfirmationGates(candidate: {
-  verification_status: VerificationStatus;
-  philippines_eligibility: PhilippinesEligibility;
-  remote_status: RemoteStatus;
-  all_stages_remote_verified: number;
-  additional_wagering_required: number;
-  entry_cost_amount: number;
-}): void {
-  if (candidate.verification_status !== "confirmed") return;
-
-  const violations: string[] = [];
-  if (candidate.philippines_eligibility !== "confirmed") {
-    violations.push("philippines_eligibility must be 'confirmed'");
-  }
-  if (
-    candidate.remote_status !== "fully_remote" &&
-    candidate.remote_status !== "hybrid_remote_eligible"
-  ) {
-    violations.push("remote_status must be 'fully_remote' or 'hybrid_remote_eligible'");
-  }
-  if (candidate.all_stages_remote_verified !== 1) {
-    violations.push("all_stages_remote_verified must be 1 (true)");
-  }
-  if (candidate.additional_wagering_required !== 0) {
-    violations.push("additional_wagering_required must be 0 (false)");
-  }
-  if (candidate.entry_cost_amount > 0) {
-    violations.push("entry_cost_amount must be 0");
-  }
-
-  if (violations.length > 0) {
+export function assertStatusAllowedByVerification(
+  requestedStatus: VerificationStatus,
+  verification: VerificationResult
+): void {
+  if (requestedStatus === "confirmed" && verification.recommendedStatus !== "confirmed") {
     throw new HttpError(
       422,
-      "Cannot mark opportunity as 'confirmed' because hard eligibility gates are not satisfied",
-      { violations }
+      "Cannot mark opportunity as 'confirmed' because verification requirements are not satisfied",
+      {
+        recommendedStatus: verification.recommendedStatus,
+        violations: [
+          ...verification.exclusionReasons,
+          ...verification.missingRequirements
+        ],
+        exclusionReasons: verification.exclusionReasons,
+        missingRequirements: verification.missingRequirements
+      }
     );
+  }
+
+  if (!verification.hardGatePassed) {
+    if (verification.recommendedStatus === "expired" && requestedStatus !== "expired") {
+      throw new HttpError(
+        422,
+        "Cannot assign an active status to an expired opportunity",
+        {
+          recommendedStatus: "expired",
+          violations: verification.exclusionReasons,
+          exclusionReasons: verification.exclusionReasons
+        }
+      );
+    }
+
+    if (
+      verification.recommendedStatus === "excluded" &&
+      requestedStatus !== "excluded" &&
+      requestedStatus !== "expired"
+    ) {
+      throw new HttpError(
+        422,
+        "Cannot assign a non-excluded status to an opportunity failing hard eligibility gates",
+        {
+          recommendedStatus: "excluded",
+          violations: verification.exclusionReasons,
+          exclusionReasons: verification.exclusionReasons
+        }
+      );
+    }
   }
 }
 
-async function assertOrganiserExists(db: D1Database, organiserId: string): Promise<void> {
+async function getOrganiserOrThrow(db: D1Database, organiserId: string): Promise<Organiser> {
   const row = await db
-    .prepare("SELECT id FROM organisers WHERE id = ?")
+    .prepare("SELECT * FROM organisers WHERE id = ?")
     .bind(organiserId)
-    .first<{ id: string }>();
+    .first<Organiser>();
   if (!row) {
     throw new HttpError(400, `Referenced organiser_id '${organiserId}' does not exist`);
   }
+  return row;
 }
 
 export async function handleOpportunitiesCollection(
@@ -261,18 +277,33 @@ export async function handleOpportunitiesCollection(
     const last_verified_at = optionalIsoDate(body, "last_verified_at") ?? null;
     const change_reason = optionalString(body, "change_reason", 500) ?? "Opportunity created";
 
-    if (organiser_id) {
-      await assertOrganiserExists(db, organiser_id);
-    }
+    const [organiser, prefs] = await Promise.all([
+      organiser_id ? getOrganiserOrThrow(db, organiser_id) : Promise.resolve(null),
+      getUserPreferences(db)
+    ]);
 
-    assertConfirmationGates({
-      verification_status,
-      philippines_eligibility,
-      remote_status,
-      all_stages_remote_verified,
-      additional_wagering_required,
-      entry_cost_amount
-    });
+    const verification = evaluateOpportunityVerification(
+      {
+        title,
+        description,
+        rules_url,
+        entry_cost_amount,
+        additional_wagering_required,
+        philippines_eligibility,
+        remote_status,
+        all_stages_remote_verified,
+        remote_payout_verified,
+        registration_deadline,
+        withdrawal_conditions,
+        payment_method
+      },
+      organiser,
+      [],
+      Date.now(),
+      { targetCountries: prefs.targetCountries }
+    );
+
+    assertStatusAllowedByVerification(verification_status, verification);
 
     await db.batch([
       db
@@ -388,47 +419,60 @@ export async function handleOpportunityItem(
     const updates: string[] = [];
     const bindings: unknown[] = [];
 
-    const nextState = {
-      verification_status: existing.verification_status,
-      philippines_eligibility: existing.philippines_eligibility,
-      remote_status: existing.remote_status,
-      all_stages_remote_verified: existing.all_stages_remote_verified,
-      additional_wagering_required: existing.additional_wagering_required,
-      entry_cost_amount: existing.entry_cost_amount
-    };
+    const merged: Opportunity = { ...existing };
+    let resolvedOrganiser: Organiser | null | undefined;
 
     const setField = (column: string, value: unknown) => {
       updates.push(`${column} = ?`);
       bindings.push(value);
     };
 
-    if ("title" in body) setField("title", requireString(body, "title", 300));
+    if ("title" in body) {
+      merged.title = requireString(body, "title", 300);
+      setField("title", merged.title);
+    }
     if ("organiser_id" in body) {
       const organiserId = optionalString(body, "organiser_id", 128) ?? null;
-      if (organiserId) {
-        await assertOrganiserExists(db, organiserId);
-      }
+      resolvedOrganiser = organiserId ? await getOrganiserOrThrow(db, organiserId) : null;
+      merged.organiser_id = organiserId;
       setField("organiser_id", organiserId);
     }
-    if ("category" in body) setField("category", requireString(body, "category", 100));
-    if ("official_url" in body) setField("official_url", requireHttpUrl(body, "official_url"));
-    if ("registration_url" in body) {
-      setField("registration_url", optionalHttpUrl(body, "registration_url") ?? null);
+    if ("category" in body) {
+      merged.category = requireString(body, "category", 100);
+      setField("category", merged.category);
     }
-    if ("rules_url" in body) setField("rules_url", optionalHttpUrl(body, "rules_url") ?? null);
-    if ("description" in body) setField("description", optionalString(body, "description", 8000) ?? null);
+    if ("official_url" in body) {
+      merged.official_url = requireHttpUrl(body, "official_url");
+      setField("official_url", merged.official_url);
+    }
+    if ("registration_url" in body) {
+      merged.registration_url = optionalHttpUrl(body, "registration_url") ?? null;
+      setField("registration_url", merged.registration_url);
+    }
+    if ("rules_url" in body) {
+      merged.rules_url = optionalHttpUrl(body, "rules_url") ?? null;
+      setField("rules_url", merged.rules_url);
+    }
+    if ("description" in body) {
+      merged.description = optionalString(body, "description", 8000) ?? null;
+      setField("description", merged.description);
+    }
     if ("prize_pool_amount" in body) {
-      setField("prize_pool_amount", optionalNumber(body, "prize_pool_amount", { min: 0 }) ?? null);
+      merged.prize_pool_amount = optionalNumber(body, "prize_pool_amount", { min: 0 }) ?? null;
+      setField("prize_pool_amount", merged.prize_pool_amount);
     }
     if ("prize_currency" in body) {
-      setField("prize_currency", optionalString(body, "prize_currency", 16) ?? null);
+      merged.prize_currency = optionalString(body, "prize_currency", 16) ?? null;
+      setField("prize_currency", merged.prize_currency);
     }
     if ("first_prize_amount" in body) {
-      setField("first_prize_amount", optionalNumber(body, "first_prize_amount", { min: 0 }) ?? null);
+      merged.first_prize_amount = optionalNumber(body, "first_prize_amount", { min: 0 }) ?? null;
+      setField("first_prize_amount", merged.first_prize_amount);
     }
     if ("reward_type" in body) {
       const value = optionalEnum(body, "reward_type", REWARD_TYPES);
       if (!value) throw new HttpError(400, "Field 'reward_type' is invalid");
+      merged.reward_type = value;
       setField("reward_type", value);
     }
     if ("entry_cost_amount" in body) {
@@ -436,80 +480,123 @@ export async function handleOpportunityItem(
       if (value === null || value === undefined) {
         throw new HttpError(400, "Field 'entry_cost_amount' must be a number >= 0");
       }
-      nextState.entry_cost_amount = value;
+      merged.entry_cost_amount = value;
       setField("entry_cost_amount", value);
     }
     if ("entry_cost_currency" in body) {
-      setField("entry_cost_currency", requireString(body, "entry_cost_currency", 16));
+      merged.entry_cost_currency = requireString(body, "entry_cost_currency", 16);
+      setField("entry_cost_currency", merged.entry_cost_currency);
     }
     if ("additional_wagering_required" in body) {
       const value = optionalFlag(body, "additional_wagering_required");
       if (value === undefined) throw new HttpError(400, "Field 'additional_wagering_required' is invalid");
-      nextState.additional_wagering_required = value;
+      merged.additional_wagering_required = value;
       setField("additional_wagering_required", value);
     }
     if ("philippines_eligibility" in body) {
       const value = optionalEnum(body, "philippines_eligibility", PHILIPPINES_ELIGIBILITY_VALUES);
       if (!value) throw new HttpError(400, "Field 'philippines_eligibility' is invalid");
-      nextState.philippines_eligibility = value;
+      merged.philippines_eligibility = value;
       setField("philippines_eligibility", value);
     }
     if ("remote_status" in body) {
       const value = optionalEnum(body, "remote_status", REMOTE_STATUS_VALUES);
       if (!value) throw new HttpError(400, "Field 'remote_status' is invalid");
-      nextState.remote_status = value;
+      merged.remote_status = value;
       setField("remote_status", value);
     }
     if ("all_stages_remote_verified" in body) {
       const value = optionalFlag(body, "all_stages_remote_verified");
       if (value === undefined) throw new HttpError(400, "Field 'all_stages_remote_verified' is invalid");
-      nextState.all_stages_remote_verified = value;
+      merged.all_stages_remote_verified = value;
       setField("all_stages_remote_verified", value);
     }
     if ("remote_payout_verified" in body) {
       const value = optionalFlag(body, "remote_payout_verified");
       if (value === undefined) throw new HttpError(400, "Field 'remote_payout_verified' is invalid");
+      merged.remote_payout_verified = value;
       setField("remote_payout_verified", value);
     }
     if ("payment_method" in body) {
-      setField("payment_method", optionalString(body, "payment_method", 200) ?? null);
+      merged.payment_method = optionalString(body, "payment_method", 200) ?? null;
+      setField("payment_method", merged.payment_method);
     }
     if ("withdrawal_conditions" in body) {
-      setField("withdrawal_conditions", optionalString(body, "withdrawal_conditions", 2000) ?? null);
+      merged.withdrawal_conditions = optionalString(body, "withdrawal_conditions", 2000) ?? null;
+      setField("withdrawal_conditions", merged.withdrawal_conditions);
     }
     if ("registration_deadline" in body) {
-      setField("registration_deadline", optionalIsoDate(body, "registration_deadline") ?? null);
+      merged.registration_deadline = optionalIsoDate(body, "registration_deadline") ?? null;
+      setField("registration_deadline", merged.registration_deadline);
     }
-    if ("event_start" in body) setField("event_start", optionalIsoDate(body, "event_start") ?? null);
-    if ("event_end" in body) setField("event_end", optionalIsoDate(body, "event_end") ?? null);
+    if ("event_start" in body) {
+      merged.event_start = optionalIsoDate(body, "event_start") ?? null;
+      setField("event_start", merged.event_start);
+    }
+    if ("event_end" in body) {
+      merged.event_end = optionalIsoDate(body, "event_end") ?? null;
+      setField("event_end", merged.event_end);
+    }
     if ("verification_status" in body) {
       const value = optionalEnum(body, "verification_status", VERIFICATION_STATUSES);
       if (!value) throw new HttpError(400, "Field 'verification_status' is invalid");
-      nextState.verification_status = value;
+      merged.verification_status = value;
       setField("verification_status", value);
     }
     if ("exclusion_reason" in body) {
-      setField("exclusion_reason", optionalString(body, "exclusion_reason", 1000) ?? null);
+      merged.exclusion_reason = optionalString(body, "exclusion_reason", 1000) ?? null;
+      setField("exclusion_reason", merged.exclusion_reason);
     }
     if ("skill_alignment" in body) {
-      setField("skill_alignment", optionalString(body, "skill_alignment", 1000) ?? null);
+      merged.skill_alignment = optionalString(body, "skill_alignment", 1000) ?? null;
+      setField("skill_alignment", merged.skill_alignment);
     }
     if ("estimated_hours" in body) {
-      setField("estimated_hours", optionalNumber(body, "estimated_hours", { min: 0 }) ?? null);
+      merged.estimated_hours = optionalNumber(body, "estimated_hours", { min: 0 }) ?? null;
+      setField("estimated_hours", merged.estimated_hours);
     }
     if ("last_verified_at" in body) {
-      setField("last_verified_at", optionalIsoDate(body, "last_verified_at") ?? null);
+      merged.last_verified_at = optionalIsoDate(body, "last_verified_at") ?? null;
+      setField("last_verified_at", merged.last_verified_at);
     }
 
     if (updates.length === 0) {
       throw new HttpError(400, "No valid fields provided to update");
     }
 
-    assertConfirmationGates(nextState);
+    const [organiser, evidenceRows, prefs, regionsMap] = await Promise.all([
+      resolvedOrganiser !== undefined
+        ? Promise.resolve(resolvedOrganiser)
+        : merged.organiser_id
+          ? db
+              .prepare("SELECT * FROM organisers WHERE id = ?")
+              .bind(merged.organiser_id)
+              .first<Organiser>()
+          : Promise.resolve(null),
+      db
+        .prepare("SELECT * FROM evidence WHERE opportunity_id = ? ORDER BY checked_at DESC")
+        .bind(id)
+        .all<Evidence>(),
+      getUserPreferences(db),
+      getOpportunityRegionsMap(db)
+    ]);
+
+    const verification = evaluateOpportunityVerification(
+      merged,
+      organiser,
+      evidenceRows.results ?? [],
+      Date.now(),
+      {
+        targetCountries: prefs.targetCountries,
+        regionMeta: regionsMap.get(id) ?? null
+      }
+    );
+
+    assertStatusAllowedByVerification(merged.verification_status, verification);
 
     const changeReason =
       optionalString(body, "change_reason", 500) ?? "Verification status updated";
-    const statusChanged = nextState.verification_status !== existing.verification_status;
+    const statusChanged = merged.verification_status !== existing.verification_status;
 
     updates.push("updated_at = CURRENT_TIMESTAMP");
 
@@ -530,7 +617,7 @@ export async function handleOpportunityItem(
             newId(),
             id,
             existing.verification_status,
-            nextState.verification_status,
+            merged.verification_status,
             changeReason
           )
       );
@@ -604,7 +691,78 @@ export async function handleOpportunityEvidence(
       .bind(id)
       .first<Evidence>();
 
-    return json({ item: created }, 201);
+    // Re-evaluate parent opportunity in case newly added evidence reveals a hard exclusion
+    const parent = await db
+      .prepare("SELECT * FROM opportunities WHERE id = ?")
+      .bind(opportunityId)
+      .first<Opportunity>();
+    let opportunityDowngraded = false;
+    let newStatus: VerificationStatus | undefined;
+
+    if (parent && parent.verification_status !== "excluded" && parent.verification_status !== "expired") {
+      const [organiser, allEvidence, prefs, regionsMap] = await Promise.all([
+        parent.organiser_id
+          ? db
+              .prepare("SELECT * FROM organisers WHERE id = ?")
+              .bind(parent.organiser_id)
+              .first<Organiser>()
+          : Promise.resolve(null),
+        db
+          .prepare("SELECT * FROM evidence WHERE opportunity_id = ? ORDER BY checked_at DESC")
+          .bind(opportunityId)
+          .all<Evidence>(),
+        getUserPreferences(db),
+        getOpportunityRegionsMap(db)
+      ]);
+
+      const verification = evaluateOpportunityVerification(
+        parent,
+        organiser,
+        allEvidence.results ?? [],
+        Date.now(),
+        {
+          targetCountries: prefs.targetCountries,
+          regionMeta: regionsMap.get(opportunityId) ?? null
+        }
+      );
+
+      if (!verification.hardGatePassed) {
+        const exclusionReason =
+          verification.exclusionReasons.length > 0
+            ? verification.exclusionReasons.join("; ")
+            : null;
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE opportunities
+               SET verification_status = ?,
+                   exclusion_reason = ?,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?`
+            )
+            .bind(verification.recommendedStatus, exclusionReason, opportunityId),
+          db
+            .prepare(
+              `INSERT INTO opportunity_history (id, opportunity_id, previous_status, new_status, change_reason)
+               VALUES (?, ?, ?, ?, ?)`
+            )
+            .bind(
+              newId(),
+              opportunityId,
+              parent.verification_status,
+              verification.recommendedStatus,
+              `Evidence revealed hard-gate failure: ${exclusionReason ?? verification.recommendedStatus}`
+            )
+        ]);
+        opportunityDowngraded = true;
+        newStatus = verification.recommendedStatus;
+      }
+    }
+
+    return json(
+      opportunityDowngraded ? { item: created, opportunityDowngraded, newStatus } : { item: created },
+      201
+    );
   }
 
   throw new HttpError(405, "Method not allowed");
@@ -620,16 +778,78 @@ export async function handleEvidenceItem(
   }
 
   const existing = await db
-    .prepare("SELECT id FROM evidence WHERE id = ?")
+    .prepare("SELECT id, opportunity_id FROM evidence WHERE id = ?")
     .bind(id)
-    .first<{ id: string }>();
+    .first<{ id: string; opportunity_id: string }>();
 
   if (!existing) {
     throw new HttpError(404, "Evidence record not found");
   }
 
   await db.prepare("DELETE FROM evidence WHERE id = ?").bind(id).run();
-  return json({ deleted: true, id });
+
+  const parent = await db
+    .prepare("SELECT * FROM opportunities WHERE id = ?")
+    .bind(existing.opportunity_id)
+    .first<Opportunity>();
+
+  let opportunityDowngraded = false;
+  let newStatus: VerificationStatus | undefined;
+
+  if (parent && parent.verification_status === "confirmed") {
+    const [organiser, remainingEvidence, prefs, regionsMap] = await Promise.all([
+      parent.organiser_id
+        ? db
+            .prepare("SELECT * FROM organisers WHERE id = ?")
+            .bind(parent.organiser_id)
+            .first<Organiser>()
+        : Promise.resolve(null),
+      db
+        .prepare("SELECT * FROM evidence WHERE opportunity_id = ? ORDER BY checked_at DESC")
+        .bind(existing.opportunity_id)
+        .all<Evidence>(),
+      getUserPreferences(db),
+      getOpportunityRegionsMap(db)
+    ]);
+
+    const verification = evaluateOpportunityVerification(
+      parent,
+      organiser,
+      remainingEvidence.results ?? [],
+      Date.now(),
+      {
+        targetCountries: prefs.targetCountries,
+        regionMeta: regionsMap.get(existing.opportunity_id) ?? null
+      }
+    );
+
+    if (verification.recommendedStatus !== "confirmed") {
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE opportunities
+             SET verification_status = ?,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?`
+          )
+          .bind(verification.recommendedStatus, existing.opportunity_id),
+        db
+          .prepare(
+            `INSERT INTO opportunity_history (id, opportunity_id, previous_status, new_status, change_reason)
+             VALUES (?, ?, 'confirmed', ?, 'Supporting evidence deleted; confirmation requirements no longer satisfied')`
+          )
+          .bind(newId(), existing.opportunity_id, verification.recommendedStatus)
+      ]);
+      opportunityDowngraded = true;
+      newStatus = verification.recommendedStatus;
+    }
+  }
+
+  return json(
+    opportunityDowngraded
+      ? { deleted: true, id, opportunityDowngraded, newStatus }
+      : { deleted: true, id }
+  );
 }
 
 export async function handleOpportunityHistory(
@@ -676,7 +896,7 @@ export async function handleOpportunityVerify(
     throw new HttpError(404, "Opportunity not found");
   }
 
-  const [organiser, evidenceRows] = await Promise.all([
+  const [organiser, evidenceRows, prefs, regionsMap] = await Promise.all([
     existing.organiser_id
       ? db
           .prepare("SELECT * FROM organisers WHERE id = ?")
@@ -686,11 +906,16 @@ export async function handleOpportunityVerify(
     db
       .prepare("SELECT * FROM evidence WHERE opportunity_id = ? ORDER BY checked_at DESC")
       .bind(opportunityId)
-      .all<Evidence>()
+      .all<Evidence>(),
+    getUserPreferences(db),
+    getOpportunityRegionsMap(db)
   ]);
 
   const evidence = evidenceRows.results ?? [];
-  const verification = evaluateOpportunityVerification(existing, organiser, evidence);
+  const verification = evaluateOpportunityVerification(existing, organiser, evidence, Date.now(), {
+    targetCountries: prefs.targetCountries,
+    regionMeta: regionsMap.get(opportunityId) ?? null
+  });
   const exclusionReason =
     verification.exclusionReasons.length > 0
       ? verification.exclusionReasons.join("; ")
