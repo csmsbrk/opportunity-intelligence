@@ -22,16 +22,52 @@ import type { RegionOption } from "../shared/regions";
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    credentials: "same-origin",
     ...init,
     headers: {
+      accept: "application/json",
       ...(init?.body ? { "content-type": "application/json" } : {}),
       ...(init?.headers ?? {})
     }
   });
-  const data = (await res.json().catch(() => ({}))) as T & {
-    error?: string;
-    details?: { violations?: string[] };
-  };
+
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  const isJson = contentType.includes("application/json");
+  const isAccessRedirect =
+    res.type === "opaqueredirect" ||
+    (res.redirected &&
+      (res.url.includes("/cdn-cgi/access/login") ||
+        res.url.includes("cloudflareaccess.com") ||
+        !isJson));
+
+  if (isAccessRedirect) {
+    throw new Error(
+      "Your Cloudflare Access session has expired. Please reload the page to sign in again."
+    );
+  }
+
+  if (res.status === 401 || (res.status === 403 && !isJson)) {
+    throw new Error(
+      "Authentication required. Please reload the page to sign in through Cloudflare Access."
+    );
+  }
+
+  if (!isJson) {
+    throw new Error(
+      res.ok
+        ? "Unexpected non-JSON response from API (possible expired Cloudflare Access session). Please reload the page."
+        : `Unexpected response from API (HTTP ${res.status}).`
+    );
+  }
+
+  const data = (await res.json().catch(() => null)) as
+    | (T & { error?: string; details?: { violations?: string[] } })
+    | null;
+
+  if (data === null) {
+    throw new Error(`Invalid JSON response from API (HTTP ${res.status}).`);
+  }
+
   if (!res.ok) {
     const violations = data.details?.violations?.join("; ");
     throw new Error(violations ? `${data.error}: ${violations}` : data.error ?? `HTTP ${res.status}`);
@@ -40,7 +76,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getHealth: () => requestJson<HealthStatus>("/api/health"),
+  getDiagnostics: () => requestJson<HealthStatus>("/api/diagnostics"),
 
   getStats: () => requestJson<{ stats: StatsSummary }>("/api/stats"),
 

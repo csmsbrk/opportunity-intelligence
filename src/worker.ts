@@ -1,3 +1,4 @@
+import { authenticateRequest, type AuthEnv } from "./server/auth";
 import { generateAgentBriefing } from "./server/engine/ai-agent";
 import { runDiscoveryCycle } from "./server/engine/discovery";
 import { errorResponse, HttpError, json } from "./server/http";
@@ -17,7 +18,7 @@ import { handlePreferences } from "./server/routes/preferences";
 import { handleSourceItem, handleSourcesCollection } from "./server/routes/sources";
 import { handleStats } from "./server/routes/stats";
 
-interface Env {
+export interface Env extends AuthEnv {
   DB: D1Database;
   ASSETS: Fetcher;
   AI?: Ai;
@@ -31,7 +32,14 @@ const EXPECTED_TABLES = [
   "opportunity_history"
 ] as const;
 
-async function handleHealth(env: Env): Promise<Response> {
+function handlePublicHealth(): Response {
+  return json({
+    status: "ok",
+    service: "opportunity-intelligence"
+  });
+}
+
+async function handleDiagnostics(env: Env): Promise<Response> {
   const databaseConfigured = Boolean(env.DB);
   if (!databaseConfigured) {
     return json(
@@ -40,7 +48,8 @@ async function handleHealth(env: Env): Promise<Response> {
         service: "opportunity-intelligence",
         databaseConfigured: false,
         databaseReachable: false,
-        schemaReady: false
+        schemaReady: false,
+        aiConfigured: Boolean(env.AI)
       },
       503
     );
@@ -82,6 +91,7 @@ async function handleHealth(env: Env): Promise<Response> {
       schemaReady ? 200 : 503
     );
   } catch (err) {
+    console.error("Diagnostics database check failed:", err);
     return json(
       {
         status: "degraded",
@@ -90,7 +100,7 @@ async function handleHealth(env: Env): Promise<Response> {
         databaseReachable: false,
         schemaReady: false,
         aiConfigured: Boolean(env.AI),
-        error: err instanceof Error ? err.message : "Database check failed"
+        error: "Database check failed"
       },
       503
     );
@@ -100,11 +110,22 @@ async function handleHealth(env: Env): Promise<Response> {
 async function routeApi(request: Request, env: Env, url: URL): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "");
 
+  // Minimal public liveness endpoint — never exposes internal diagnostics
   if (path === "/api/health") {
     if (request.method !== "GET") {
       throw new HttpError(405, "Method not allowed");
     }
-    return handleHealth(env);
+    return handlePublicHealth();
+  }
+
+  // All other /api/* routes require valid Bearer token or Cloudflare Access JWT
+  await authenticateRequest(request, env);
+
+  if (path === "/api/diagnostics") {
+    if (request.method !== "GET") {
+      throw new HttpError(405, "Method not allowed");
+    }
+    return handleDiagnostics(env);
   }
 
   if (!env.DB) {
@@ -198,12 +219,14 @@ export default {
         return await routeApi(request, env, url);
       } catch (err) {
         if (err instanceof HttpError) {
-          return errorResponse(err.status, err.message, err.details);
+          const res = errorResponse(err.status, err.message, err.details);
+          if (err.status === 401) {
+            res.headers.set("www-authenticate", 'Bearer realm="opportunity-intelligence"');
+          }
+          return res;
         }
-        return errorResponse(
-          500,
-          err instanceof Error ? err.message : "Internal server error"
-        );
+        console.error("Unhandled API error:", err);
+        return errorResponse(500, "Internal server error");
       }
     }
 

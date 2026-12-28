@@ -132,7 +132,7 @@ export default function App() {
     setError(null);
     try {
       const [h, st, opps, orgs, srcs, hist, prefsRes] = await Promise.all([
-        api.getHealth(),
+        api.getDiagnostics(),
         api.getStats(),
         api.getOpportunities({ sort: "score", limit: 200 }),
         api.getOrganisers(),
