@@ -633,8 +633,8 @@ export async function runDiscoveryCycle(db: D1Database): Promise<DiscoveryRunSum
             title: candidate.title,
             description: candidate.description,
             rules_url: candidate.rulesUrl,
-            entry_cost_amount: 0,
-            additional_wagering_required: 0,
+            entry_cost_amount: null,
+            additional_wagering_required: null,
             philippines_eligibility: "unknown",
             remote_status: candidate.remoteStatus,
             all_stages_remote_verified: 0,
@@ -665,7 +665,7 @@ export async function runDiscoveryCycle(db: D1Database): Promise<DiscoveryRunSum
                 remote_status, all_stages_remote_verified, remote_payout_verified,
                 registration_deadline, verification_status, exclusion_reason, skill_alignment
               ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'PHP', 0, ?, ?, 0, 0, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'PHP', NULL, ?, ?, 0, 0, ?, ?, ?, ?
               )`
             )
             .bind(

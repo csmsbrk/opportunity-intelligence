@@ -150,6 +150,18 @@ export function optionalFlag(
   throw new HttpError(400, `Field '${field}' must be a boolean or 0/1`);
 }
 
+export function optionalNullableFlag(
+  obj: Record<string, unknown>,
+  field: string
+): number | null | undefined {
+  if (!(field in obj) || obj[field] === undefined) return undefined;
+  const value = obj[field];
+  if (value === null) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (value === 0 || value === 1) return value;
+  throw new HttpError(400, `Field '${field}' must be a boolean, 0, 1, or null`);
+}
+
 export function optionalIsoDate(
   obj: Record<string, unknown>,
   field: string

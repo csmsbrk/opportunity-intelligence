@@ -38,8 +38,8 @@ export interface AiExtractedFacts {
   remote_status: RemoteStatus;
   all_stages_remote_verified: boolean;
   remote_evidence_quote: string | null;
-  entry_cost_amount: number;
-  additional_wagering_required: boolean;
+  entry_cost_amount: number | null;
+  additional_wagering_required: boolean | null;
   prize_pool_amount: number | null;
   prize_currency: string | null;
   reward_type: RewardType;
@@ -221,8 +221,11 @@ function parseAiJson(raw: string): AiExtractedFacts | null {
         Number.isFinite(parsed.entry_cost_amount) &&
         parsed.entry_cost_amount >= 0
           ? parsed.entry_cost_amount
-          : 0,
-      additional_wagering_required: Boolean(parsed.additional_wagering_required),
+          : null,
+      additional_wagering_required:
+        typeof parsed.additional_wagering_required === "boolean"
+          ? parsed.additional_wagering_required
+          : null,
       prize_pool_amount:
         typeof parsed.prize_pool_amount === "number" &&
         Number.isFinite(parsed.prize_pool_amount) &&
@@ -258,7 +261,7 @@ async function analyzeWithWorkersAi(
   const systemPrompt = `You are a strict compliance and opportunity research analyst for a developer evaluating remote, free (0 budget) online competitions.
 The user's target countries/regions are: ${targetList}.
 Analyze the provided webpage text and extract ONLY facts directly supported by the text.
-NEVER guess or assume country eligibility or remote payout if the text does not explicitly mention it.
+NEVER guess or assume country eligibility, free entry, no wagering, or remote payout if the text does not explicitly mention it.
 Return ONLY a single valid JSON object with these exact keys:
 {
   "title": string | null,
@@ -272,8 +275,8 @@ Return ONLY a single valid JSON object with these exact keys:
   "remote_status": "fully_remote" | "hybrid_remote_eligible" | "in_person" | "unknown",
   "all_stages_remote_verified": boolean,
   "remote_evidence_quote": string | null,
-  "entry_cost_amount": number,
-  "additional_wagering_required": boolean,
+  "entry_cost_amount": number | null,
+  "additional_wagering_required": boolean | null,
   "prize_pool_amount": number | null,
   "prize_currency": string | null,
   "reward_type": "cash" | "crypto" | "product" | "credit" | "other" | "unknown",
@@ -285,7 +288,8 @@ Return ONLY a single valid JSON object with these exact keys:
 Rules:
 - Use 2-letter ISO country codes (e.g. "PH", "US", "SG", "GB", "CA", "EU", "GLOBAL") in eligible_countries and excluded_countries.
 - Set region_scope="global" if open worldwide (except standard OFAC/sanctioned countries); "allowlist" if restricted to a specific list of countries; "restricted" if limited to one country/region.
-- Set additional_wagering_required=true if deposits, bets, wagering, buy-ins, or paid subscriptions are required.
+- Set entry_cost_amount=0 ONLY if text explicitly states free entry / no purchase necessary / $0 fee; otherwise return null.
+- Set additional_wagering_required=false ONLY if text explicitly states no purchase, deposit, or wagering is required; true if deposits/bets/wagering/subscriptions are required; otherwise return null.
 - Set registration_deadline as ISO-8601 date if explicitly stated, else null.`;
 
   const result = (await ai.run(DEFAULT_AI_MODEL, {
@@ -399,10 +403,17 @@ export async function researchOpportunityWithAgent(
     title,
     description,
     rules_url: extracted?.rules_url ?? existing?.rules_url ?? null,
-    entry_cost_amount: extracted?.entry_cost_amount ?? existing?.entry_cost_amount ?? 0,
-    additional_wagering_required: extracted?.additional_wagering_required
-      ? 1
-      : existing?.additional_wagering_required ?? 0,
+    entry_cost_amount:
+      extracted?.entry_cost_amount !== undefined && extracted.entry_cost_amount !== null
+        ? extracted.entry_cost_amount
+        : existing?.entry_cost_amount ?? null,
+    additional_wagering_required:
+      extracted?.additional_wagering_required !== undefined &&
+      extracted.additional_wagering_required !== null
+        ? extracted.additional_wagering_required
+          ? 1
+          : 0
+        : existing?.additional_wagering_required ?? null,
     philippines_eligibility:
       extracted && extracted.philippines_eligibility !== "unknown"
         ? extracted.philippines_eligibility

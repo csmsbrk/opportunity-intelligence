@@ -43,6 +43,8 @@ export default function OpportunityDrawer({
   const [score, setScore] = useState<ScoreBreakdown | null>(null);
 
   // Editable verification fields
+  const [entryCostInput, setEntryCostInput] = useState("");
+  const [wageringState, setWageringState] = useState<"unknown" | "0" | "1">("unknown");
   const [phEligibility, setPhEligibility] = useState<PhilippinesEligibility>("unknown");
   const [remoteStatus, setRemoteStatus] = useState<RemoteStatus>("unknown");
   const [allStagesRemote, setAllStagesRemote] = useState(false);
@@ -71,6 +73,16 @@ export default function OpportunityDrawer({
       setHistory(data.history);
       setScore(data.score);
 
+      setEntryCostInput(
+        data.item.entry_cost_amount === null ? "" : String(data.item.entry_cost_amount)
+      );
+      setWageringState(
+        data.item.additional_wagering_required === null
+          ? "unknown"
+          : data.item.additional_wagering_required === 1
+            ? "1"
+            : "0"
+      );
       setPhEligibility(data.item.philippines_eligibility);
       setRemoteStatus(data.item.remote_status);
       setAllStagesRemote(data.item.all_stages_remote_verified === 1);
@@ -97,7 +109,12 @@ export default function OpportunityDrawer({
     setError(null);
     setMessage(null);
     try {
+      const parsedEntryCost =
+        entryCostInput.trim() === "" ? null : Number(entryCostInput.trim());
       await api.updateOpportunity(opportunityId, {
+        entry_cost_amount: parsedEntryCost,
+        additional_wagering_required:
+          wageringState === "unknown" ? null : wageringState === "1" ? 1 : 0,
         philippines_eligibility: phEligibility,
         remote_status: remoteStatus,
         all_stages_remote_verified: allStagesRemote ? 1 : 0,
@@ -210,7 +227,12 @@ export default function OpportunityDrawer({
               </span>
               <span className="badge badge-neutral">{item.category.replace(/_/g, " ")}</span>
               <span className="badge badge-neutral">
-                Entry: {item.entry_cost_amount === 0 ? "FREE (₱0)" : `${item.entry_cost_currency} ${item.entry_cost_amount}`}
+                Entry:{" "}
+                {item.entry_cost_amount === null
+                  ? "Unknown"
+                  : item.entry_cost_amount === 0
+                    ? "FREE (₱0)"
+                    : `${item.entry_cost_currency} ${item.entry_cost_amount}`}
               </span>
               {item.prize_pool_amount !== null && (
                 <span className="badge badge-accent">
@@ -290,6 +312,28 @@ export default function OpportunityDrawer({
                 </button>
               </div>
               <form className="form-grid" onSubmit={handleSaveVerification}>
+                <label>
+                  Entry Cost (blank = unknown, 0 = verified free)
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={entryCostInput}
+                    onChange={(e) => setEntryCostInput(e.target.value)}
+                    placeholder="Unknown"
+                  />
+                </label>
+                <label>
+                  Wagering / Deposit Required
+                  <select
+                    value={wageringState}
+                    onChange={(e) => setWageringState(e.target.value as "unknown" | "0" | "1")}
+                  >
+                    <option value="unknown">unknown</option>
+                    <option value="0">no (verified)</option>
+                    <option value="1">yes (excluded)</option>
+                  </select>
+                </label>
                 <label>
                   Philippines Eligibility
                   <select

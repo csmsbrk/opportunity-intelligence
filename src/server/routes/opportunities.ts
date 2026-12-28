@@ -20,6 +20,7 @@ import {
   optionalFlag,
   optionalHttpUrl,
   optionalIsoDate,
+  optionalNullableFlag,
   optionalNumber,
   optionalString,
   parseJsonBody,
@@ -255,9 +256,10 @@ export async function handleOpportunitiesCollection(
     const prize_currency = optionalString(body, "prize_currency", 16) ?? null;
     const first_prize_amount = optionalNumber(body, "first_prize_amount", { min: 0 }) ?? null;
     const reward_type = optionalEnum(body, "reward_type", REWARD_TYPES) ?? "unknown";
-    const entry_cost_amount = optionalNumber(body, "entry_cost_amount", { min: 0 }) ?? 0;
+    const entry_cost_amount = optionalNumber(body, "entry_cost_amount", { min: 0 }) ?? null;
     const entry_cost_currency = optionalString(body, "entry_cost_currency", 16) ?? "PHP";
-    const additional_wagering_required = optionalFlag(body, "additional_wagering_required") ?? 0;
+    const additional_wagering_required =
+      optionalNullableFlag(body, "additional_wagering_required") ?? null;
     const philippines_eligibility =
       optionalEnum(body, "philippines_eligibility", PHILIPPINES_ELIGIBILITY_VALUES) ?? "unknown";
     const remote_status =
@@ -477,8 +479,8 @@ export async function handleOpportunityItem(
     }
     if ("entry_cost_amount" in body) {
       const value = optionalNumber(body, "entry_cost_amount", { min: 0 });
-      if (value === null || value === undefined) {
-        throw new HttpError(400, "Field 'entry_cost_amount' must be a number >= 0");
+      if (value === undefined) {
+        throw new HttpError(400, "Field 'entry_cost_amount' must be a number >= 0 or null");
       }
       merged.entry_cost_amount = value;
       setField("entry_cost_amount", value);
@@ -488,8 +490,10 @@ export async function handleOpportunityItem(
       setField("entry_cost_currency", merged.entry_cost_currency);
     }
     if ("additional_wagering_required" in body) {
-      const value = optionalFlag(body, "additional_wagering_required");
-      if (value === undefined) throw new HttpError(400, "Field 'additional_wagering_required' is invalid");
+      const value = optionalNullableFlag(body, "additional_wagering_required");
+      if (value === undefined) {
+        throw new HttpError(400, "Field 'additional_wagering_required' is invalid");
+      }
       merged.additional_wagering_required = value;
       setField("additional_wagering_required", value);
     }

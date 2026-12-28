@@ -350,7 +350,16 @@ export default function App() {
               <div className="opp-meta">
                 <span>PH: <strong>{opp.philippines_eligibility}</strong></span>
                 <span>Remote: <strong>{opp.remote_status.replace(/_/g, " ")}</strong></span>
-                <span>Entry: <strong>{opp.entry_cost_amount === 0 ? "₱0" : `${opp.entry_cost_currency} ${opp.entry_cost_amount}`}</strong></span>
+                <span>
+                  Entry:{" "}
+                  <strong>
+                    {opp.entry_cost_amount === null
+                      ? "Unknown"
+                      : opp.entry_cost_amount === 0
+                        ? "₱0"
+                        : `${opp.entry_cost_currency} ${opp.entry_cost_amount}`}
+                  </strong>
+                </span>
                 {opp.prize_pool_amount !== null && (
                   <span>
                     Prize: <strong>{opp.prize_currency ?? ""} {opp.prize_pool_amount.toLocaleString()}</strong>

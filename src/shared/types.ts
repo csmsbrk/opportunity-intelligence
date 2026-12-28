@@ -89,9 +89,9 @@ export interface Opportunity {
   prize_currency: string | null;
   first_prize_amount: number | null;
   reward_type: RewardType;
-  entry_cost_amount: number;
+  entry_cost_amount: number | null;
   entry_cost_currency: string;
-  additional_wagering_required: number;
+  additional_wagering_required: number | null;
   philippines_eligibility: PhilippinesEligibility;
   remote_status: RemoteStatus;
   all_stages_remote_verified: number;

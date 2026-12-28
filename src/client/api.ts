@@ -130,6 +130,8 @@ export const api = {
   updateOpportunity: (
     id: string,
     payload: Partial<{
+      entry_cost_amount: number | null;
+      additional_wagering_required: number | null;
       philippines_eligibility: PhilippinesEligibility;
       remote_status: RemoteStatus;
       all_stages_remote_verified: number;

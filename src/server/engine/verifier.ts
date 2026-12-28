@@ -261,7 +261,7 @@ export function evaluateOpportunityVerification(
   }
 
   // 3. Hard gate: entry cost > 0 (₱0 budget)
-  if (opportunity.entry_cost_amount > 0) {
+  if (opportunity.entry_cost_amount !== null && opportunity.entry_cost_amount > 0) {
     exclusionReasons.push(`Entry cost (${opportunity.entry_cost_amount}) exceeds 0 budget`);
   }
 
@@ -330,6 +330,12 @@ export function evaluateOpportunityVerification(
 
   if (!hasConfirmedRegion) {
     missingRequirements.push(`Official rules confirming eligibility for ${targetNames}`);
+  }
+  if (opportunity.entry_cost_amount === null) {
+    missingRequirements.push("Verification that entry is free (₱0)");
+  }
+  if (opportunity.additional_wagering_required === null) {
+    missingRequirements.push("Verification that no wagering or deposit is required");
   }
   if (remoteStatus !== "fully_remote" && remoteStatus !== "hybrid_remote_eligible") {
     missingRequirements.push("Verification that participation is fully remote");
