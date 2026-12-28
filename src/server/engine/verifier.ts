@@ -1,3 +1,8 @@
+import {
+  DEFAULT_TARGET_COUNTRIES,
+  formatRegionName,
+  normalizeCountryList
+} from "../../shared/regions";
 import type {
   Evidence,
   Opportunity,
@@ -7,6 +12,17 @@ import type {
   VerificationStatus
 } from "../../shared/types";
 
+export interface RegionMetaInput {
+  region_scope: "global" | "allowlist" | "restricted" | "unknown";
+  eligible_countries: string[];
+  excluded_countries: string[];
+}
+
+export interface VerificationOptions {
+  targetCountries?: string[];
+  regionMeta?: RegionMetaInput | null;
+}
+
 export interface VerificationResult {
   recommendedStatus: VerificationStatus;
   hardGatePassed: boolean;
@@ -14,6 +30,9 @@ export interface VerificationResult {
   missingRequirements: string[];
   philippinesEligibility: PhilippinesEligibility;
   remoteStatus: RemoteStatus;
+  targetCountries: string[];
+  eligibleForCountries: string[];
+  excludedForCountries: string[];
 }
 
 const WAGERING_PATTERNS = [
@@ -34,18 +53,41 @@ const IN_PERSON_PATTERNS = [
   /\bphysical prize pickup only\b/i
 ];
 
-const PH_EXCLUDED_PATTERNS = [
-  /\bphilippines (?:is |are )?(?:excluded|not eligible|ineligible)\b/i,
-  /\b(?:us|u\.s\.|united states) residents only\b/i,
-  /\bopen only to (?:legal )?residents of the (?:united states|us|uk|united kingdom|canada|european union)\b/i,
-  /\b(?:uk|canada|eu|australia) only\b/i
+const COUNTRY_ONLY_PATTERNS: Array<{ pattern: RegExp; allowed: string[] }> = [
+  {
+    pattern: /\b(?:us|u\.s\.|united states) residents only\b|\bopen only to (?:legal )?residents of the (?:united states|us)\b/i,
+    allowed: ["US"]
+  },
+  {
+    pattern: /\b(?:uk|united kingdom) (?:residents )?only\b|\bopen only to (?:legal )?residents of the (?:united kingdom|uk)\b/i,
+    allowed: ["GB"]
+  },
+  {
+    pattern: /\bcanada (?:residents )?only\b|\bopen only to (?:legal )?residents of canada\b/i,
+    allowed: ["CA"]
+  },
+  {
+    pattern: /\b(?:eu|european union) (?:residents )?only\b|\bopen only to (?:legal )?residents of the (?:european union|eu)\b/i,
+    allowed: ["EU", "DE", "FR", "NL"]
+  },
+  {
+    pattern: /\baustralia (?:residents )?only\b/i,
+    allowed: ["AU"]
+  },
+  {
+    pattern: /\bindia (?:residents )?only\b/i,
+    allowed: ["IN"]
+  },
+  {
+    pattern: /\bsingapore (?:residents )?only\b/i,
+    allowed: ["SG"]
+  }
 ];
 
-const PH_POSITIVE_PATTERNS = [
+const GLOBAL_POSITIVE_PATTERNS = [
   /\bopen worldwide\b/i,
   /\bglobal(?:ly)? eligible\b/i,
   /\binternational participants welcome\b/i,
-  /\bphilippines\b/i,
   /\bopen to (?:all )?countries\b/i
 ];
 
@@ -57,6 +99,103 @@ const REMOTE_POSITIVE_PATTERNS = [
   /\bvirtual hackathon\b/i,
   /\bremote participation\b/i
 ];
+
+function evaluateTargetCountries(
+  targetCountries: string[],
+  combinedText: string,
+  phEligibility: PhilippinesEligibility,
+  regionMeta?: RegionMetaInput | null
+): { eligible: string[]; excluded: string[]; unknown: string[] } {
+  const eligible: string[] = [];
+  const excluded: string[] = [];
+  const unknown: string[] = [];
+
+  // Check if text explicitly restricts to a specific country
+  let textOnlyAllowed: string[] | null = null;
+  for (const rule of COUNTRY_ONLY_PATTERNS) {
+    if (rule.pattern.test(combinedText)) {
+      textOnlyAllowed = rule.allowed;
+      break;
+    }
+  }
+
+  const phExplicitlyExcluded =
+    phEligibility === "excluded" ||
+    /\bphilippines (?:is |are )?(?:excluded|not eligible|ineligible)\b/i.test(combinedText);
+
+  const isGloballyOpen =
+    regionMeta?.region_scope === "global" ||
+    GLOBAL_POSITIVE_PATTERNS.some((p) => p.test(combinedText));
+
+  for (const code of targetCountries) {
+    if (code === "GLOBAL") {
+      if (textOnlyAllowed) {
+        excluded.push(code);
+      } else if (isGloballyOpen || phEligibility === "confirmed") {
+        eligible.push(code);
+      } else {
+        unknown.push(code);
+      }
+      continue;
+    }
+
+    if (regionMeta?.excluded_countries.includes(code)) {
+      excluded.push(code);
+      continue;
+    }
+
+    if (code === "PH" && phExplicitlyExcluded) {
+      excluded.push(code);
+      continue;
+    }
+
+    if (textOnlyAllowed) {
+      if (textOnlyAllowed.includes(code)) {
+        eligible.push(code);
+      } else {
+        excluded.push(code);
+      }
+      continue;
+    }
+
+    if (regionMeta?.region_scope === "allowlist" && regionMeta.eligible_countries.length > 0) {
+      if (
+        regionMeta.eligible_countries.includes(code) ||
+        regionMeta.eligible_countries.includes("GLOBAL")
+      ) {
+        eligible.push(code);
+      } else {
+        excluded.push(code);
+      }
+      continue;
+    }
+
+    if (regionMeta?.eligible_countries.includes(code)) {
+      eligible.push(code);
+      continue;
+    }
+
+    if (code === "PH" && phEligibility === "confirmed") {
+      eligible.push(code);
+      continue;
+    }
+
+    if (isGloballyOpen) {
+      eligible.push(code);
+      continue;
+    }
+
+    // Legacy confirmed global Devpost records that confirmed PH without excluding other non-OFAC countries
+    if (phEligibility === "confirmed" && (!regionMeta || regionMeta.region_scope === "unknown")) {
+      eligible.push(code);
+      continue;
+    }
+
+    unknown.push(code);
+  }
+
+  return { eligible, excluded, unknown };
+}
 
 export function evaluateOpportunityVerification(
   opportunity: Pick<
@@ -76,8 +215,13 @@ export function evaluateOpportunityVerification(
   >,
   organiser?: Pick<Organiser, "legitimacy_status"> | null,
   evidence: Array<Pick<Evidence, "claim" | "evidence_text" | "confidence">> = [],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options?: VerificationOptions
 ): VerificationResult {
+  const targetCountries = normalizeCountryList(
+    options?.targetCountries ?? DEFAULT_TARGET_COUNTRIES
+  );
+
   const combinedText = [
     opportunity.title,
     opportunity.description ?? "",
@@ -101,7 +245,10 @@ export function evaluateOpportunityVerification(
         exclusionReasons: ["Registration deadline has passed"],
         missingRequirements: [],
         philippinesEligibility,
-        remoteStatus
+        remoteStatus,
+        targetCountries,
+        eligibleForCountries: [],
+        excludedForCountries: targetCountries
       };
     }
   }
@@ -115,7 +262,7 @@ export function evaluateOpportunityVerification(
 
   // 3. Hard gate: entry cost > 0 (₱0 budget)
   if (opportunity.entry_cost_amount > 0) {
-    exclusionReasons.push(`Entry cost (${opportunity.entry_cost_amount}) exceeds ₱0 budget`);
+    exclusionReasons.push(`Entry cost (${opportunity.entry_cost_amount}) exceeds 0 budget`);
   }
 
   // 4. Hard gate: in-person / physical attendance
@@ -126,12 +273,21 @@ export function evaluateOpportunityVerification(
     exclusionReasons.push("Rules/description indicate mandatory in-person attendance");
   }
 
-  // 5. Hard gate: Philippines eligibility
-  if (philippinesEligibility === "excluded") {
-    exclusionReasons.push("Participants from the Philippines are excluded");
-  } else if (PH_EXCLUDED_PATTERNS.some((pattern) => pattern.test(combinedText))) {
+  // 5. Hard gate: target country eligibility
+  const geo = evaluateTargetCountries(
+    targetCountries,
+    combinedText,
+    philippinesEligibility,
+    options?.regionMeta
+  );
+
+  if (geo.excluded.includes("PH")) {
     philippinesEligibility = "excluded";
-    exclusionReasons.push("Geographic restrictions exclude the Philippines");
+  }
+
+  if (geo.excluded.length === targetCountries.length) {
+    const names = targetCountries.map(formatRegionName).join(", ");
+    exclusionReasons.push(`Participants from selected region(s) (${names}) are excluded`);
   }
 
   // 6. Hard gate: Organiser excluded
@@ -146,14 +302,18 @@ export function evaluateOpportunityVerification(
       exclusionReasons,
       missingRequirements: [],
       philippinesEligibility,
-      remoteStatus
+      remoteStatus,
+      targetCountries,
+      eligibleForCountries: geo.eligible,
+      excludedForCountries: geo.excluded
     };
   }
 
   // Infer soft signals without ever promoting to 'confirmed' automatically
   if (
     philippinesEligibility === "unknown" &&
-    PH_POSITIVE_PATTERNS.some((pattern) => pattern.test(combinedText))
+    (GLOBAL_POSITIVE_PATTERNS.some((pattern) => pattern.test(combinedText)) ||
+      /\bphilippines\b/i.test(combinedText))
   ) {
     philippinesEligibility = "conditional";
   }
@@ -165,9 +325,11 @@ export function evaluateOpportunityVerification(
     remoteStatus = "fully_remote";
   }
 
-  // Check confirmation requirements
-  if (philippinesEligibility !== "confirmed") {
-    missingRequirements.push("Official rules confirming Philippines eligibility");
+  const targetNames = targetCountries.map(formatRegionName).join(", ");
+  const hasConfirmedRegion = geo.eligible.length > 0;
+
+  if (!hasConfirmedRegion) {
+    missingRequirements.push(`Official rules confirming eligibility for ${targetNames}`);
   }
   if (remoteStatus !== "fully_remote" && remoteStatus !== "hybrid_remote_eligible") {
     missingRequirements.push("Verification that participation is fully remote");
@@ -176,7 +338,7 @@ export function evaluateOpportunityVerification(
     missingRequirements.push("Verification that all stages (including finals) are remote");
   }
   if (opportunity.remote_payout_verified !== 1) {
-    missingRequirements.push("Verification of remote prize payout or delivery to the Philippines");
+    missingRequirements.push(`Verification of remote prize payout or delivery to ${targetNames}`);
   }
   if (!opportunity.rules_url && evidence.length === 0) {
     missingRequirements.push("Official rules URL or supporting evidence record");
@@ -189,12 +351,15 @@ export function evaluateOpportunityVerification(
       exclusionReasons: [],
       missingRequirements: [],
       philippinesEligibility,
-      remoteStatus
+      remoteStatus,
+      targetCountries,
+      eligibleForCountries: geo.eligible,
+      excludedForCountries: geo.excluded
     };
   }
 
   const hasSomeEvidence =
-    philippinesEligibility === "confirmed" ||
+    hasConfirmedRegion ||
     philippinesEligibility === "conditional" ||
     remoteStatus === "fully_remote" ||
     remoteStatus === "hybrid_remote_eligible" ||
@@ -207,6 +372,9 @@ export function evaluateOpportunityVerification(
     exclusionReasons: [],
     missingRequirements,
     philippinesEligibility,
-    remoteStatus
+    remoteStatus,
+    targetCountries,
+    eligibleForCountries: geo.eligible,
+    excludedForCountries: geo.excluded
   };
 }

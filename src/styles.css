@@ -142,6 +142,10 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: #80e0c0
 .ev-meta { display: flex; justify-content: space-between; gap: 10px; align-items: center; font-size: 12px; margin-top: 6px; word-break: break-all; }
 .settings-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
 .settings-list li { font-size: 13px; color: #c4d2e4; line-height: 1.5; }
+.region-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.region-chip { background: #0e1828; border: 1px solid #2b3c57; border-radius: 999px; padding: 6px 12px; font-size: 12px; color: #a8b7cb; cursor: pointer; }
+.region-chip:hover { border-color: #80e0c080; color: #edf2f8; }
+.region-chip.active { background: #10251f; border-color: #80e0c0; color: #80e0c0; font-weight: 600; }
 
 footer { display: flex; justify-content: space-between; gap: 16px; padding: 22px 0 32px; border-top: 1px solid #263247; color: #71839d; font-size: 11px; }
 

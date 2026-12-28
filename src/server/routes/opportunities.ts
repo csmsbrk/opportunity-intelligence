@@ -29,6 +29,11 @@ import {
 } from "../http";
 import { scoreOpportunity } from "../engine/scorer";
 import { evaluateOpportunityVerification } from "../engine/verifier";
+import {
+  getOpportunityRegionsMap,
+  getUserPreferences,
+  parseCountriesQueryParam
+} from "./preferences";
 
 interface OpportunityListRow extends Opportunity {
   organiser_name: string | null;
@@ -190,12 +195,20 @@ export async function handleOpportunitiesCollection(
       .bind(...bindings)
       .first<{ total: number }>();
 
+    const [prefs, regionsMap] = await Promise.all([
+      getUserPreferences(db),
+      getOpportunityRegionsMap(db)
+    ]);
+    const targetCountries = parseCountriesQueryParam(url, prefs.targetCountries);
+
     const enriched = (rows.results ?? []).map((row) => ({
       ...row,
       score: scoreOpportunity(
         row,
         row.organiser_legitimacy ? { legitimacy_status: row.organiser_legitimacy } : null,
-        row.evidence_count
+        row.evidence_count,
+        Date.now(),
+        { targetCountries, regionMeta: regionsMap.get(row.id) ?? null }
       )
     }));
 
@@ -205,6 +218,7 @@ export async function handleOpportunitiesCollection(
 
     return json({
       items: enriched,
+      targetCountries,
       total: totalRow?.total ?? 0,
       limit,
       offset

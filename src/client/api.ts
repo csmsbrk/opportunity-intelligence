@@ -15,8 +15,10 @@ import type {
   RewardType,
   ScoreBreakdown,
   StatsSummary,
+  UserPreferences,
   VerificationStatus
 } from "../shared/types";
+import type { RegionOption } from "../shared/regions";
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -183,5 +185,19 @@ export const api = {
     }),
 
   getHistory: () =>
-    requestJson<{ items: GlobalHistoryItem[] }>("/api/history?limit=60")
+    requestJson<{ items: GlobalHistoryItem[] }>("/api/history?limit=60"),
+
+  getPreferences: () =>
+    requestJson<{ preferences: UserPreferences; supportedRegions: RegionOption[] }>(
+      "/api/preferences"
+    ),
+
+  updatePreferences: (payload: Partial<UserPreferences>) =>
+    requestJson<{ preferences: UserPreferences; supportedRegions: RegionOption[] }>(
+      "/api/preferences",
+      {
+        method: "PUT",
+        body: JSON.stringify(payload)
+      }
+    )
 };

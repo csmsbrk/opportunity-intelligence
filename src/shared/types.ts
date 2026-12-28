@@ -156,8 +156,16 @@ export interface ScoreBreakdown {
   matchedSkills: string[];
   missingRequirements: string[];
   exclusionReasons: string[];
+  eligibleForCountries: string[];
+  excludedForCountries: string[];
   estimatedWinProbability: number | null;
   explanation: string;
+}
+
+export interface UserPreferences {
+  targetCountries: string[];
+  currency: string;
+  maxEntryBudget: number;
 }
 
 export interface EnrichedOpportunity extends Opportunity {

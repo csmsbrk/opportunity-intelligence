@@ -1,3 +1,8 @@
+import {
+  formatRegionName,
+  normalizeCountryCode,
+  normalizeCountryList
+} from "../../shared/regions";
 import type {
   Evidence,
   Opportunity,
@@ -7,11 +12,17 @@ import type {
   RewardType
 } from "../../shared/types";
 import { newId } from "../http";
+import {
+  getOpportunityRegionsMap,
+  getUserPreferences,
+  upsertOpportunityRegions,
+  type OpportunityRegionMeta
+} from "../routes/preferences";
 import { classifyCategory } from "./discovery";
 import { detectMatchedSkills, scoreOpportunity, type ScoreBreakdown } from "./scorer";
 import { evaluateOpportunityVerification, type VerificationResult } from "./verifier";
 
-const USER_AGENT = "OpportunityIntelligenceAgent/0.1 (+remote-ph-monitor)";
+const USER_AGENT = "OpportunityIntelligenceAgent/0.1 (+remote-multi-region-monitor)";
 const DEFAULT_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct";
 
 export interface AiExtractedFacts {
@@ -19,7 +30,10 @@ export interface AiExtractedFacts {
   organiser_name: string | null;
   summary: string | null;
   philippines_eligibility: PhilippinesEligibility;
-  philippines_evidence_quote: string | null;
+  region_scope: OpportunityRegionMeta["region_scope"];
+  eligible_countries: string[];
+  excluded_countries: string[];
+  region_evidence_quote: string | null;
   remote_status: RemoteStatus;
   all_stages_remote_verified: boolean;
   remote_evidence_quote: string | null;
@@ -36,6 +50,7 @@ export interface AiExtractedFacts {
 
 export interface AgentResearchResult {
   opportunity: Opportunity;
+  targetCountries: string[];
   aiUsed: boolean;
   aiModel: string | null;
   extracted: AiExtractedFacts | null;
@@ -107,6 +122,28 @@ function sanitizePhEligibility(val: unknown): PhilippinesEligibility {
   return "unknown";
 }
 
+function sanitizeRegionScope(val: unknown): OpportunityRegionMeta["region_scope"] {
+  if (val === "global" || val === "allowlist" || val === "restricted" || val === "unknown") {
+    return val;
+  }
+  return "unknown";
+}
+
+function sanitizeCountryArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== "string") continue;
+    const code = normalizeCountryCode(item);
+    if (code && !seen.has(code)) {
+      seen.add(code);
+      out.push(code);
+    }
+  }
+  return out;
+}
+
 function sanitizeRemoteStatus(val: unknown): RemoteStatus {
   if (
     val === "fully_remote" ||
@@ -151,8 +188,19 @@ function parseAiJson(raw: string): AiExtractedFacts | null {
         ? parsed.rules_url
         : null;
 
+    const quoteRaw =
+      typeof parsed.region_evidence_quote === "string" && parsed.region_evidence_quote.trim()
+        ? parsed.region_evidence_quote.trim().slice(0, 500)
+        : typeof parsed.philippines_evidence_quote === "string" &&
+            parsed.philippines_evidence_quote.trim()
+          ? parsed.philippines_evidence_quote.trim().slice(0, 500)
+          : null;
+
     return {
-      title: typeof parsed.title === "string" && parsed.title.trim() ? parsed.title.trim().slice(0, 250) : null,
+      title:
+        typeof parsed.title === "string" && parsed.title.trim()
+          ? parsed.title.trim().slice(0, 250)
+          : null,
       organiser_name:
         typeof parsed.organiser_name === "string" && parsed.organiser_name.trim()
           ? parsed.organiser_name.trim().slice(0, 150)
@@ -162,11 +210,10 @@ function parseAiJson(raw: string): AiExtractedFacts | null {
           ? parsed.summary.trim().slice(0, 1200)
           : null,
       philippines_eligibility: sanitizePhEligibility(parsed.philippines_eligibility),
-      philippines_evidence_quote:
-        typeof parsed.philippines_evidence_quote === "string" &&
-        parsed.philippines_evidence_quote.trim()
-          ? parsed.philippines_evidence_quote.trim().slice(0, 500)
-          : null,
+      region_scope: sanitizeRegionScope(parsed.region_scope),
+      eligible_countries: sanitizeCountryArray(parsed.eligible_countries),
+      excluded_countries: sanitizeCountryArray(parsed.excluded_countries),
+      region_evidence_quote: quoteRaw,
       remote_status: sanitizeRemoteStatus(parsed.remote_status),
       all_stages_remote_verified: Boolean(parsed.all_stages_remote_verified),
       remote_evidence_quote:
@@ -207,18 +254,25 @@ function parseAiJson(raw: string): AiExtractedFacts | null {
 async function analyzeWithWorkersAi(
   ai: Ai,
   url: string,
-  pageText: string
+  pageText: string,
+  targetCountries: string[]
 ): Promise<AiExtractedFacts | null> {
-  const systemPrompt = `You are a strict compliance and opportunity research analyst for a developer living in the Philippines with a ₱0 budget.
+  const targetList = targetCountries.map((c) => `${c} (${formatRegionName(c)})`).join(", ");
+
+  const systemPrompt = `You are a strict compliance and opportunity research analyst for a developer evaluating remote, free (0 budget) online competitions.
+The user's target countries/regions are: ${targetList}.
 Analyze the provided webpage text and extract ONLY facts directly supported by the text.
-NEVER guess or assume Philippines eligibility or remote payout if the text does not explicitly mention it.
+NEVER guess or assume country eligibility or remote payout if the text does not explicitly mention it.
 Return ONLY a single valid JSON object with these exact keys:
 {
   "title": string | null,
   "organiser_name": string | null,
   "summary": string | null,
   "philippines_eligibility": "confirmed" | "conditional" | "unverified" | "excluded" | "unknown",
-  "philippines_evidence_quote": string | null,
+  "region_scope": "global" | "allowlist" | "restricted" | "unknown",
+  "eligible_countries": string[],
+  "excluded_countries": string[],
+  "region_evidence_quote": string | null,
   "remote_status": "fully_remote" | "hybrid_remote_eligible" | "in_person" | "unknown",
   "all_stages_remote_verified": boolean,
   "remote_evidence_quote": string | null,
@@ -233,8 +287,8 @@ Return ONLY a single valid JSON object with these exact keys:
   "rules_url": string | null
 }
 Rules:
-- Set philippines_eligibility="confirmed" ONLY if text explicitly says worldwide/global/Philippines eligible without excluding the Philippines.
-- Set philippines_eligibility="excluded" if restricted to US/UK/EU/Canada/other countries excluding the Philippines.
+- Use 2-letter ISO country codes (e.g. "PH", "US", "SG", "GB", "CA", "EU", "GLOBAL") in eligible_countries and excluded_countries.
+- Set region_scope="global" if open worldwide (except standard OFAC/sanctioned countries); "allowlist" if restricted to a specific list of countries; "restricted" if limited to one country/region.
 - Set additional_wagering_required=true if deposits, bets, wagering, buy-ins, or paid subscriptions are required.
 - Set registration_deadline as ISO-8601 date if explicitly stated, else null.`;
 
@@ -246,7 +300,7 @@ Rules:
         content: `URL: ${url}\n\nWEBPAGE TEXT:\n${pageText.slice(0, 8000)}`
       }
     ],
-    max_tokens: 700,
+    max_tokens: 750,
     temperature: 0.1
   })) as { response?: string };
 
@@ -257,8 +311,13 @@ Rules:
 export async function researchOpportunityWithAgent(
   db: D1Database,
   ai: Ai | undefined,
-  input: { opportunityId?: string; url?: string }
+  input: { opportunityId?: string; url?: string; countries?: string[] }
 ): Promise<AgentResearchResult> {
+  const prefs = await getUserPreferences(db);
+  const targetCountries = input.countries
+    ? normalizeCountryList(input.countries)
+    : prefs.targetCountries;
+
   let existing: Opportunity | null = null;
 
   if (input.opportunityId) {
@@ -300,14 +359,13 @@ export async function researchOpportunityWithAgent(
 
   if (ai && pageFetched && pageText.length > 80) {
     try {
-      extracted = await analyzeWithWorkersAi(ai, targetUrl, pageText);
+      extracted = await analyzeWithWorkersAi(ai, targetUrl, pageText, targetCountries);
       aiUsed = extracted !== null;
     } catch {
       aiUsed = false;
     }
   }
 
-  // Upsert organiser if AI found one and opportunity has none
   let organiserId = existing?.organiser_id ?? null;
   if (!organiserId && extracted?.organiser_name) {
     const foundOrg = await db
@@ -334,7 +392,8 @@ export async function researchOpportunityWithAgent(
     pageTitle ||
     new URL(targetUrl).hostname;
 
-  const description = extracted?.summary || existing?.description || (pageText ? pageText.slice(0, 600) : null);
+  const description =
+    extracted?.summary || existing?.description || (pageText ? pageText.slice(0, 600) : null);
   const category = existing?.category || classifyCategory(`${title} ${description ?? ""}`);
   const matchedSkills = detectMatchedSkills(`${title} ${description ?? ""} ${category}`);
   const skillAlignment =
@@ -345,10 +404,9 @@ export async function researchOpportunityWithAgent(
     description,
     rules_url: extracted?.rules_url ?? existing?.rules_url ?? null,
     entry_cost_amount: extracted?.entry_cost_amount ?? existing?.entry_cost_amount ?? 0,
-    additional_wagering_required:
-      extracted?.additional_wagering_required
-        ? 1
-        : existing?.additional_wagering_required ?? 0,
+    additional_wagering_required: extracted?.additional_wagering_required
+      ? 1
+      : existing?.additional_wagering_required ?? 0,
     philippines_eligibility:
       extracted && extracted.philippines_eligibility !== "unknown"
         ? extracted.philippines_eligibility
@@ -357,14 +415,12 @@ export async function researchOpportunityWithAgent(
       extracted && extracted.remote_status !== "unknown"
         ? extracted.remote_status
         : existing?.remote_status ?? "unknown",
-    all_stages_remote_verified:
-      extracted?.all_stages_remote_verified
-        ? 1
-        : existing?.all_stages_remote_verified ?? 0,
-    remote_payout_verified:
-      extracted?.remote_payout_verified
-        ? 1
-        : existing?.remote_payout_verified ?? 0,
+    all_stages_remote_verified: extracted?.all_stages_remote_verified
+      ? 1
+      : existing?.all_stages_remote_verified ?? 0,
+    remote_payout_verified: extracted?.remote_payout_verified
+      ? 1
+      : existing?.remote_payout_verified ?? 0,
     registration_deadline:
       extracted?.registration_deadline ?? existing?.registration_deadline ?? null,
     withdrawal_conditions: existing?.withdrawal_conditions ?? null,
@@ -387,11 +443,33 @@ export async function researchOpportunityWithAgent(
       ).results ?? []
     : [];
 
-  // Deterministic hard-gate verifier always has final authority
+  const regionsMap = await getOpportunityRegionsMap(db);
+  const existingRegionMeta = existing ? regionsMap.get(existing.id) ?? null : null;
+
+  const nextRegionMeta: OpportunityRegionMeta | null = extracted
+    ? {
+        opportunity_id: existing?.id ?? "",
+        region_scope:
+          extracted.region_scope !== "unknown"
+            ? extracted.region_scope
+            : existingRegionMeta?.region_scope ?? "unknown",
+        eligible_countries:
+          extracted.eligible_countries.length > 0
+            ? extracted.eligible_countries
+            : existingRegionMeta?.eligible_countries ?? [],
+        excluded_countries:
+          extracted.excluded_countries.length > 0
+            ? extracted.excluded_countries
+            : existingRegionMeta?.excluded_countries ?? []
+      }
+    : existingRegionMeta;
+
   const verification = evaluateOpportunityVerification(
     candidateFields,
     organiser,
-    existingEvidence
+    existingEvidence,
+    Date.now(),
+    { targetCountries, regionMeta: nextRegionMeta }
   );
 
   const oppId = existing?.id ?? newId();
@@ -467,8 +545,8 @@ export async function researchOpportunityWithAgent(
             existing.verification_status,
             verification.recommendedStatus,
             aiUsed
-              ? `Workers AI agent verified page (${DEFAULT_AI_MODEL})`
-              : "Rule-based agent verification"
+              ? `Workers AI agent verified page for [${targetCountries.join(", ")}]`
+              : `Rule-based verification for [${targetCountries.join(", ")}]`
           )
       );
     }
@@ -522,13 +600,13 @@ export async function researchOpportunityWithAgent(
           oppId,
           verification.recommendedStatus,
           aiUsed
-            ? `Researched and added by Workers AI agent (${DEFAULT_AI_MODEL})`
-            : "Added by agent"
+            ? `Researched by Workers AI agent for [${targetCountries.join(", ")}]`
+            : `Added by agent for [${targetCountries.join(", ")}]`
         )
     );
   }
 
-  if (extracted?.philippines_evidence_quote) {
+  if (extracted?.region_evidence_quote) {
     statements.push(
       db
         .prepare(
@@ -539,8 +617,8 @@ export async function researchOpportunityWithAgent(
           newId(),
           oppId,
           targetUrl,
-          `Philippines eligibility: ${extracted.philippines_eligibility}`,
-          extracted.philippines_evidence_quote
+          `Region eligibility (${extracted.region_scope}): eligible=[${extracted.eligible_countries.join(", ")}] excluded=[${extracted.excluded_countries.join(", ")}]`,
+          extracted.region_evidence_quote
         )
     );
     evidenceAdded++;
@@ -566,15 +644,29 @@ export async function researchOpportunityWithAgent(
 
   await db.batch(statements);
 
+  if (nextRegionMeta) {
+    await upsertOpportunityRegions(db, {
+      ...nextRegionMeta,
+      opportunity_id: oppId
+    });
+  }
+
   const updated = (await db
     .prepare("SELECT * FROM opportunities WHERE id = ?")
     .bind(oppId)
     .first<Opportunity>())!;
 
-  const score = scoreOpportunity(updated, organiser, existingEvidence.length + evidenceAdded);
+  const score = scoreOpportunity(
+    updated,
+    organiser,
+    existingEvidence.length + evidenceAdded,
+    Date.now(),
+    { targetCountries, regionMeta: nextRegionMeta }
+  );
 
   return {
     opportunity: updated,
+    targetCountries,
     aiUsed,
     aiModel: aiUsed ? DEFAULT_AI_MODEL : null,
     extracted,
@@ -589,9 +681,10 @@ export async function researchOpportunityWithAgent(
 export async function generateAgentBriefing(
   db: D1Database,
   ai: Ai | undefined,
-  options?: { maxAnalyze?: number; limit?: number }
+  options?: { maxAnalyze?: number; limit?: number; countries?: string[] }
 ): Promise<{
   generatedAt: string;
+  targetCountries: string[];
   analyzedCount: number;
   summary: {
     confirmed: number;
@@ -609,12 +702,18 @@ export async function generateAgentBriefing(
     prize: string;
     deadline: string | null;
     score: number;
+    eligibleForCountries: string[];
     matchedSkills: string[];
     missingRequirements: string[];
     explanation: string;
   }>;
   markdown: string;
 }> {
+  const prefs = await getUserPreferences(db);
+  const targetCountries = options?.countries
+    ? normalizeCountryList(options.countries)
+    : prefs.targetCountries;
+
   const maxAnalyze = Math.min(Math.max(options?.maxAnalyze ?? 0, 0), 5);
   let analyzedCount = 0;
 
@@ -632,7 +731,10 @@ export async function generateAgentBriefing(
 
     for (const row of candidates.results ?? []) {
       try {
-        await researchOpportunityWithAgent(db, ai, { opportunityId: row.id });
+        await researchOpportunityWithAgent(db, ai, {
+          opportunityId: row.id,
+          countries: targetCountries
+        });
         analyzedCount++;
       } catch {
         // continue with remaining items
@@ -641,23 +743,26 @@ export async function generateAgentBriefing(
   }
 
   const limit = Math.min(Math.max(options?.limit ?? 10, 1), 25);
-  const rows = await db
-    .prepare(
-      `SELECT
-        o.*,
-        org.legitimacy_status AS organiser_legitimacy,
-        (SELECT COUNT(*) FROM evidence e WHERE e.opportunity_id = o.id) AS evidence_count
-       FROM opportunities o
-       LEFT JOIN organisers org ON org.id = o.organiser_id
-       WHERE o.verification_status IN ('confirmed', 'conditional', 'unverified')
-       LIMIT 100`
-    )
-    .all<
-      Opportunity & {
-        organiser_legitimacy: Organiser["legitimacy_status"] | null;
-        evidence_count: number;
-      }
-    >();
+  const [rows, regionsMap] = await Promise.all([
+    db
+      .prepare(
+        `SELECT
+          o.*,
+          org.legitimacy_status AS organiser_legitimacy,
+          (SELECT COUNT(*) FROM evidence e WHERE e.opportunity_id = o.id) AS evidence_count
+         FROM opportunities o
+         LEFT JOIN organisers org ON org.id = o.organiser_id
+         WHERE o.verification_status IN ('confirmed', 'conditional', 'unverified')
+         LIMIT 100`
+      )
+      .all<
+        Opportunity & {
+          organiser_legitimacy: Organiser["legitimacy_status"] | null;
+          evidence_count: number;
+        }
+      >(),
+    getOpportunityRegionsMap(db)
+  ]);
 
   const scored = (rows.results ?? [])
     .map((row) => ({
@@ -665,7 +770,9 @@ export async function generateAgentBriefing(
       score: scoreOpportunity(
         row,
         row.organiser_legitimacy ? { legitimacy_status: row.organiser_legitimacy } : null,
-        row.evidence_count
+        row.evidence_count,
+        Date.now(),
+        { targetCountries, regionMeta: regionsMap.get(row.id) ?? null }
       )
     }))
     .filter((entry) => entry.score.eligible)
@@ -709,24 +816,29 @@ export async function generateAgentBriefing(
         : `Unlisted (${row.reward_type})`,
     deadline: row.registration_deadline,
     score: score.total,
+    eligibleForCountries: score.eligibleForCountries,
     matchedSkills: score.matchedSkills,
     missingRequirements: score.missingRequirements,
     explanation: score.explanation
   }));
 
+  const targetNames = targetCountries.map(formatRegionName).join(", ");
   const lines: string[] = [
-    `# Opportunity Intelligence Briefing`,
+    `# Opportunity Intelligence Briefing (${targetNames})`,
     `Status counts — Confirmed: **${summary.confirmed}** | Conditional: **${summary.conditional}** | Unverified: **${summary.unverified}** | Excluded: **${summary.excluded}** | Expired: **${summary.expired}**`,
     ""
   ];
 
   if (topOpportunities.length === 0) {
-    lines.push("No eligible opportunities currently tracked. Run discovery or research a specific URL.");
+    lines.push(`No eligible opportunities found for ${targetNames}.`);
   } else {
     topOpportunities.forEach((o, i) => {
       lines.push(
         `${i + 1}. **[${o.title}](${o.official_url})** — Score **${o.score}/100** | \`${o.status.toUpperCase()}\` | Prize: ${o.prize}${o.deadline ? ` | Deadline: ${o.deadline.slice(0, 10)}` : ""}`
       );
+      if (o.eligibleForCountries.length > 0) {
+        lines.push(`   - Eligible for: ${o.eligibleForCountries.join(", ")}`);
+      }
       if (o.matchedSkills.length > 0) {
         lines.push(`   - Skills: ${o.matchedSkills.join(", ")}`);
       }
@@ -738,6 +850,7 @@ export async function generateAgentBriefing(
 
   return {
     generatedAt: new Date().toISOString(),
+    targetCountries,
     analyzedCount,
     summary,
     topOpportunities,

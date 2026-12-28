@@ -13,6 +13,7 @@ import {
   handleOpportunityVerify
 } from "./server/routes/opportunities";
 import { handleOrganiserItem, handleOrganisersCollection } from "./server/routes/organisers";
+import { handlePreferences } from "./server/routes/preferences";
 import { handleSourceItem, handleSourcesCollection } from "./server/routes/sources";
 import { handleStats } from "./server/routes/stats";
 
@@ -112,6 +113,10 @@ async function routeApi(request: Request, env: Env, url: URL): Promise<Response>
 
   if (path === "/api/stats") {
     return handleStats(request, env.DB);
+  }
+
+  if (path === "/api/preferences") {
+    return handlePreferences(request, env.DB);
   }
 
   if (path === "/api/history") {

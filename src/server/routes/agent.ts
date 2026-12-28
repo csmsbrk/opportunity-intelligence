@@ -1,3 +1,4 @@
+import { normalizeCountryList } from "../../shared/regions";
 import { generateAgentBriefing, researchOpportunityWithAgent } from "../engine/ai-agent";
 import { runDiscoveryCycle } from "../engine/discovery";
 import {
@@ -8,6 +9,7 @@ import {
   optionalString,
   parseJsonBody
 } from "../http";
+import { getUserPreferences, parseCountriesQueryParam } from "./preferences";
 
 export async function handleAgentResearch(
   request: Request,
@@ -22,12 +24,21 @@ export async function handleAgentResearch(
   const opportunityId = optionalString(body, "opportunityId", 128) ?? undefined;
   const url = optionalHttpUrl(body, "url") ?? undefined;
 
+  let countries: string[] | undefined;
+  if (Array.isArray(body.countries) && body.countries.every((v) => typeof v === "string")) {
+    countries = normalizeCountryList(body.countries);
+  }
+
   if (!opportunityId && !url) {
     throw new HttpError(400, "Provide either 'url' or 'opportunityId'");
   }
 
   try {
-    const result = await researchOpportunityWithAgent(db, ai, { opportunityId, url });
+    const result = await researchOpportunityWithAgent(db, ai, {
+      opportunityId,
+      url,
+      countries
+    });
     return json({ research: result });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Agent research failed";
@@ -44,12 +55,16 @@ export async function handleAgentBriefing(
   ai: Ai | undefined,
   url: URL
 ): Promise<Response> {
+  const prefs = await getUserPreferences(db);
+
   if (request.method === "GET") {
     const rawLimit = url.searchParams.get("limit");
     const limit = rawLimit ? Number(rawLimit) : 10;
+    const countries = parseCountriesQueryParam(url, prefs.targetCountries);
     const briefing = await generateAgentBriefing(db, ai, {
       maxAnalyze: 0,
-      limit: Number.isFinite(limit) ? limit : 10
+      limit: Number.isFinite(limit) ? limit : 10,
+      countries
     });
     return json({ briefing });
   }
@@ -58,6 +73,7 @@ export async function handleAgentBriefing(
     let runDiscovery = false;
     let maxAnalyze = 3;
     let limit = 10;
+    let countries = parseCountriesQueryParam(url, prefs.targetCountries);
 
     const contentType = request.headers.get("content-type") ?? "";
     if (contentType.toLowerCase().includes("application/json")) {
@@ -65,10 +81,17 @@ export async function handleAgentBriefing(
       runDiscovery = Boolean(body.runDiscovery);
       maxAnalyze = optionalNumber(body, "maxAnalyze", { min: 0 }) ?? 3;
       limit = optionalNumber(body, "limit", { min: 1 }) ?? 10;
+      if (Array.isArray(body.countries) && body.countries.every((v) => typeof v === "string")) {
+        countries = normalizeCountryList(body.countries);
+      }
     }
 
     const discovery = runDiscovery ? await runDiscoveryCycle(db) : null;
-    const briefing = await generateAgentBriefing(db, ai, { maxAnalyze, limit });
+    const briefing = await generateAgentBriefing(db, ai, {
+      maxAnalyze,
+      limit,
+      countries
+    });
 
     return json({
       discovery,

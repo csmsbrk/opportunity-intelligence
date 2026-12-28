@@ -1,5 +1,5 @@
 import type { Opportunity, Organiser } from "../../shared/types";
-import { evaluateOpportunityVerification } from "./verifier";
+import { evaluateOpportunityVerification, type VerificationOptions } from "./verifier";
 
 export interface ScoreBreakdown {
   total: number;
@@ -12,6 +12,8 @@ export interface ScoreBreakdown {
   matchedSkills: string[];
   missingRequirements: string[];
   exclusionReasons: string[];
+  eligibleForCountries: string[];
+  excludedForCountries: string[];
   estimatedWinProbability: number | null;
   explanation: string;
 }
@@ -49,9 +51,16 @@ export function scoreOpportunity(
   opportunity: Opportunity,
   organiser?: Pick<Organiser, "legitimacy_status"> | null,
   evidenceCount = 0,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options?: VerificationOptions
 ): ScoreBreakdown {
-  const verification = evaluateOpportunityVerification(opportunity, organiser, [], nowMs);
+  const verification = evaluateOpportunityVerification(
+    opportunity,
+    organiser,
+    [],
+    nowMs,
+    options
+  );
 
   const skillText = [
     opportunity.title,
@@ -68,7 +77,7 @@ export function scoreOpportunity(
     !verification.hardGatePassed
   ) {
     const reasons =
-      opportunity.exclusion_reason
+      opportunity.exclusion_reason && verification.exclusionReasons.length === 0
         ? [opportunity.exclusion_reason]
         : verification.exclusionReasons.length > 0
           ? verification.exclusionReasons
@@ -89,6 +98,8 @@ export function scoreOpportunity(
       matchedSkills,
       missingRequirements: [],
       exclusionReasons: reasons,
+      eligibleForCountries: verification.eligibleForCountries,
+      excludedForCountries: verification.excludedForCountries,
       estimatedWinProbability: null,
       explanation: `Excluded from ranking: ${reasons.join("; ")}.`
     };
@@ -162,7 +173,11 @@ export function scoreOpportunity(
 
   const summaryParts: string[] = [];
   if (opportunity.verification_status === "confirmed") {
-    summaryParts.push("Confirmed PH-eligible and remote");
+    const regionsLabel =
+      verification.eligibleForCountries.length > 0
+        ? verification.eligibleForCountries.join(", ")
+        : verification.targetCountries.join(", ");
+    summaryParts.push(`Confirmed eligible (${regionsLabel}) and remote`);
   } else {
     summaryParts.push(`Status is ${opportunity.verification_status} (${verification.missingRequirements.length} checks remaining)`);
   }
@@ -186,6 +201,8 @@ export function scoreOpportunity(
     matchedSkills,
     missingRequirements: verification.missingRequirements,
     exclusionReasons: [],
+    eligibleForCountries: verification.eligibleForCountries,
+    excludedForCountries: verification.excludedForCountries,
     estimatedWinProbability: null,
     explanation: `${summaryParts.join("; ")}.`
   };

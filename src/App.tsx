@@ -15,6 +15,7 @@ import {
   type RewardType,
   type StatsSummary
 } from "./shared/types";
+import { SUPPORTED_REGIONS, type RegionOption } from "./shared/regions";
 
 type NavSection =
   | "overview"
@@ -73,6 +74,9 @@ export default function App() {
   const [organisers, setOrganisers] = useState<Organiser[]>([]);
   const [sources, setSources] = useState<DiscoverySource[]>([]);
   const [history, setHistory] = useState<GlobalHistoryItem[]>([]);
+  const [targetCountries, setTargetCountries] = useState<string[]>(["PH"]);
+  const [supportedRegions, setSupportedRegions] = useState<RegionOption[]>(SUPPORTED_REGIONS);
+  const [savingRegions, setSavingRegions] = useState(false);
 
   // Explorer filters
   const [search, setSearch] = useState("");
@@ -127,13 +131,14 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [h, st, opps, orgs, srcs, hist] = await Promise.all([
+      const [h, st, opps, orgs, srcs, hist, prefsRes] = await Promise.all([
         api.getHealth(),
         api.getStats(),
         api.getOpportunities({ sort: "score", limit: 200 }),
         api.getOrganisers(),
         api.getSources(),
-        api.getHistory()
+        api.getHistory(),
+        api.getPreferences()
       ]);
       setHealth(h);
       setStats(st.stats);
@@ -141,12 +146,33 @@ export default function App() {
       setOrganisers(orgs.items);
       setSources(srcs.items);
       setHistory(hist.items);
+      setTargetCountries(prefsRes.preferences.targetCountries);
+      setSupportedRegions(prefsRes.supportedRegions);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load dashboard data");
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const handleToggleCountry = async (code: string) => {
+    const exists = targetCountries.includes(code);
+    if (exists && targetCountries.length === 1) return;
+    const next = exists
+      ? targetCountries.filter((c) => c !== code)
+      : [...targetCountries, code];
+    setSavingRegions(true);
+    setError(null);
+    try {
+      const res = await api.updatePreferences({ targetCountries: next });
+      setTargetCountries(res.preferences.targetCountries);
+      await refreshAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update regions");
+    } finally {
+      setSavingRegions(false);
+    }
+  };
 
   useEffect(() => {
     void refreshAll();
@@ -790,11 +816,40 @@ export default function App() {
               <h2>Platform settings</h2>
             </div>
           </div>
+
+          <div className="panel">
+            <div className="panel-head">
+              <h3>Target Countries / Regions ({targetCountries.join(", ")})</h3>
+              <span className="muted">
+                {savingRegions ? "Saving..." : "Click to toggle one or more countries"}
+              </span>
+            </div>
+            <p className="muted">
+              Opportunities are verified and scored against your selected regions. Keep at least one region active.
+            </p>
+            <div className="region-chips">
+              {supportedRegions.map((region) => {
+                const active = targetCountries.includes(region.code);
+                return (
+                  <button
+                    key={region.code}
+                    type="button"
+                    disabled={savingRegions}
+                    className={`region-chip ${active ? "active" : ""}`}
+                    onClick={() => void handleToggleCountry(region.code)}
+                  >
+                    {active ? "✓ " : ""}{region.name} ({region.code})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="settings-grid">
             <div className="panel">
               <h3>Non-Negotiable Eligibility Constraints</h3>
               <ul className="settings-list">
-                <li><strong>Location:</strong> Philippines</li>
+                <li><strong>Target Regions:</strong> {targetCountries.join(", ")}</li>
                 <li><strong>Currency & Budget:</strong> PHP (₱0 entry budget)</li>
                 <li><strong>Participation:</strong> Fully remote / online at every stage</li>
                 <li><strong>Hard Exclusions:</strong> Physical attendance, travel, deposits, wagering, subscriptions</li>
