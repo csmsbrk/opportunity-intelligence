@@ -19,14 +19,46 @@ import { api } from "./api";
 interface Props {
   opportunityId: string;
   isSaved: boolean;
+  devMode: boolean;
   onToggleSave: (id: string) => void;
   onClose: () => void;
   onUpdated: () => void;
 }
 
+const STATUS_LABELS: Record<VerificationStatus, string> = {
+  confirmed: "Confirmed",
+  conditional: "Needs review",
+  unverified: "Unverified",
+  excluded: "Excluded",
+  expired: "Expired"
+};
+
+function statusDotClass(status: VerificationStatus): string {
+  if (status === "confirmed") return "ok";
+  if (status === "conditional") return "warn";
+  if (status === "excluded" || status === "expired") return "danger";
+  return "";
+}
+
+function formatDeadline(iso: string | null): string {
+  if (!iso) return "Open / unlisted";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const days = Math.ceil((ms - Date.now()) / (1000 * 60 * 60 * 24));
+  const dateStr = new Date(ms).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric"
+  });
+  if (days < 0) return `${dateStr} · ended`;
+  if (days === 0) return `${dateStr} · today`;
+  return `${dateStr} · ${days}d left`;
+}
+
 export default function OpportunityDrawer({
   opportunityId,
   isSaved,
+  devMode,
   onToggleSave,
   onClose,
   onUpdated
@@ -42,7 +74,7 @@ export default function OpportunityDrawer({
   const [history, setHistory] = useState<OpportunityHistory[]>([]);
   const [score, setScore] = useState<ScoreBreakdown | null>(null);
 
-  // Editable verification fields
+  // Editable verification fields (Developer Mode)
   const [entryCostInput, setEntryCostInput] = useState("");
   const [wageringState, setWageringState] = useState<"unknown" | "0" | "1">("unknown");
   const [phEligibility, setPhEligibility] = useState<PhilippinesEligibility>("unknown");
@@ -55,7 +87,7 @@ export default function OpportunityDrawer({
   const [exclusionReason, setExclusionReason] = useState("");
   const [changeReason, setChangeReason] = useState("");
 
-  // Add evidence form
+  // Add evidence form (Developer Mode)
   const [evUrl, setEvUrl] = useState("");
   const evType = "official_rules";
   const [evClaim, setEvClaim] = useState("");
@@ -197,8 +229,19 @@ export default function OpportunityDrawer({
       <aside className="drawer" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header">
           <div>
-            <p className="eyebrow">OPPORTUNITY DETAIL & VERIFICATION</p>
+            {item && (
+              <div className="badge-row" style={{ marginBottom: 10 }}>
+                <span className={`badge badge-${item.verification_status}`}>
+                  <span className={`status-dot ${statusDotClass(item.verification_status)}`} />
+                  {STATUS_LABELS[item.verification_status]}
+                </span>
+                <span className="badge">{item.category.replace(/_/g, " ")}</span>
+              </div>
+            )}
             <h2>{item?.title ?? "Loading..."}</h2>
+            {devMode && item && (
+              <p className="micro-note mono">ID: {item.id}</p>
+            )}
           </div>
           <div className="drawer-actions">
             <button
@@ -208,8 +251,8 @@ export default function OpportunityDrawer({
             >
               {isSaved ? "★ Saved" : "☆ Save"}
             </button>
-            <button type="button" className="btn btn-secondary" onClick={onClose}>
-              Close
+            <button type="button" className="btn btn-ghost" onClick={onClose} aria-label="Close">
+              ✕
             </button>
           </div>
         </div>
@@ -218,27 +261,33 @@ export default function OpportunityDrawer({
         {message && <div className="alert alert-ok">{message}</div>}
 
         {loading || !item || !score ? (
-          <p className="muted">Loading opportunity details...</p>
+          <p className="muted">Loading details...</p>
         ) : (
           <div className="drawer-body">
-            <div className="badge-row">
-              <span className={`badge badge-${item.verification_status}`}>
-                {item.verification_status.toUpperCase()}
-              </span>
-              <span className="badge badge-neutral">{item.category.replace(/_/g, " ")}</span>
-              <span className="badge badge-neutral">
-                Entry:{" "}
-                {item.entry_cost_amount === null
-                  ? "Unknown"
-                  : item.entry_cost_amount === 0
-                    ? "FREE (₱0)"
-                    : `${item.entry_cost_currency} ${item.entry_cost_amount}`}
-              </span>
-              {item.prize_pool_amount !== null && (
-                <span className="badge badge-accent">
-                  Prize: {item.prize_currency ?? ""} {item.prize_pool_amount.toLocaleString()} ({item.reward_type})
+            {/* Key facts summary */}
+            <div className="summary-grid">
+              <div className="fact-item">
+                <span className="fact-label">Prize</span>
+                <span className="fact-value">
+                  {item.prize_pool_amount !== null
+                    ? `${item.prize_currency ?? ""} ${item.prize_pool_amount.toLocaleString()}`
+                    : "Not specified"}
                 </span>
-              )}
+              </div>
+              <div className="fact-item">
+                <span className="fact-label">Entry</span>
+                <span className="fact-value">
+                  {item.entry_cost_amount === null
+                    ? "Unverified"
+                    : item.entry_cost_amount === 0
+                      ? "Free (₱0)"
+                      : `${item.entry_cost_currency} ${item.entry_cost_amount}`}
+                </span>
+              </div>
+              <div className="fact-item">
+                <span className="fact-label">Deadline</span>
+                <span className="fact-value">{formatDeadline(item.registration_deadline)}</span>
+              </div>
             </div>
 
             {item.description && <p className="detail-desc">{item.description}</p>}
@@ -254,28 +303,34 @@ export default function OpportunityDrawer({
               )}
               {organiser && (
                 <span className="muted">
-                  Organiser: <strong>{organiser.name}</strong> ({organiser.legitimacy_status})
+                  By <strong style={{ color: "var(--text)" }}>{organiser.name}</strong>
+                  {devMode ? ` (${organiser.legitimacy_status})` : ""}
                 </span>
               )}
             </div>
+
             <p className="micro-note">
-              Manual participation only — Opportunity Intelligence never registers, submits, or accepts legal terms on your behalf.
+              Manual participation only — never registers, submits, or accepts terms automatically.
             </p>
 
-            {/* Score breakdown */}
+            {/* Score & Match Summary */}
             <section className="panel">
               <div className="panel-head">
-                <h3>Score Breakdown</h3>
+                <h3>{devMode ? "Score Breakdown" : "Match Score"}</h3>
                 <strong className="score-big">{score.total} / 100</strong>
               </div>
-              <p className="muted">{score.explanation}</p>
-              <div className="score-grid">
-                <div><span>Verification</span><strong>{score.verificationScore}/25</strong></div>
-                <div><span>Prize Quality</span><strong>{score.prizeScore}/25</strong></div>
-                <div><span>Skill Match</span><strong>{score.skillScore}/25</strong></div>
-                <div><span>Practicality</span><strong>{score.practicalityScore}/15</strong></div>
-                <div><span>Organiser</span><strong>{score.organiserScore}/10</strong></div>
-              </div>
+              <p className="muted" style={{ margin: "0 0 12px" }}>{score.explanation}</p>
+
+              {devMode && (
+                <div className="score-grid">
+                  <div><span>Verification</span><strong>{score.verificationScore}/25</strong></div>
+                  <div><span>Prize Quality</span><strong>{score.prizeScore}/25</strong></div>
+                  <div><span>Skill Match</span><strong>{score.skillScore}/25</strong></div>
+                  <div><span>Practicality</span><strong>{score.practicalityScore}/15</strong></div>
+                  <div><span>Organiser</span><strong>{score.organiserScore}/10</strong></div>
+                </div>
+              )}
+
               {score.matchedSkills.length > 0 && (
                 <div className="skill-tags">
                   {score.matchedSkills.map((s) => (
@@ -283,9 +338,13 @@ export default function OpportunityDrawer({
                   ))}
                 </div>
               )}
-              <p className="micro-note">
-                Win probability: {score.estimatedWinProbability === null ? "Not estimated (insufficient competitor evidence — never fabricated)" : `${score.estimatedWinProbability}%`}
-              </p>
+
+              {devMode && (
+                <p className="micro-note mono" style={{ marginTop: 10 }}>
+                  Win probability: {score.estimatedWinProbability === null ? "null (insufficient competitor evidence)" : `${score.estimatedWinProbability}%`}
+                </p>
+              )}
+
               {score.missingRequirements.length > 0 && (
                 <div className="missing-box">
                   <strong>Remaining checks before Confirmed:</strong>
@@ -298,226 +357,257 @@ export default function OpportunityDrawer({
               )}
             </section>
 
-            {/* Verification editor */}
+            {/* Clean Read-Only Evidence in Standard Mode, Full Editor in Dev Mode */}
             <section className="panel">
               <div className="panel-head">
-                <h3>Verification & Eligibility Review</h3>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={saving}
-                  onClick={handleAutoVerify}
-                >
-                  Re-run Auto Verify
-                </button>
+                <h3>{devMode ? `Evidence (${evidence.length})` : "Verified Notes"}</h3>
               </div>
-              <form className="form-grid" onSubmit={handleSaveVerification}>
-                <label>
-                  Entry Cost (blank = unknown, 0 = verified free)
-                  <input
-                    type="number"
-                    min="0"
-                    step="any"
-                    value={entryCostInput}
-                    onChange={(e) => setEntryCostInput(e.target.value)}
-                    placeholder="Unknown"
-                  />
-                </label>
-                <label>
-                  Wagering / Deposit Required
-                  <select
-                    value={wageringState}
-                    onChange={(e) => setWageringState(e.target.value as "unknown" | "0" | "1")}
-                  >
-                    <option value="unknown">unknown</option>
-                    <option value="0">no (verified)</option>
-                    <option value="1">yes (excluded)</option>
-                  </select>
-                </label>
-                <label>
-                  Philippines Eligibility
-                  <select
-                    value={phEligibility}
-                    onChange={(e) => setPhEligibility(e.target.value as PhilippinesEligibility)}
-                  >
-                    {PHILIPPINES_ELIGIBILITY_VALUES.map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Remote Status
-                  <select
-                    value={remoteStatus}
-                    onChange={(e) => setRemoteStatus(e.target.value as RemoteStatus)}
-                  >
-                    {REMOTE_STATUS_VALUES.map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Verification Status
-                  <select
-                    value={status}
-                    onChange={(e) => setStatus(e.target.value as VerificationStatus)}
-                  >
-                    {VERIFICATION_STATUSES.map((v) => (
-                      <option key={v} value={v}>{v}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Payment Method
-                  <input
-                    value={paymentMethod}
-                    onChange={(e) => setPaymentMethod(e.target.value)}
-                    placeholder="e.g. Wire transfer, PayPal, Wise"
-                  />
-                </label>
-                <label className="span-2">
-                  Official Rules URL
-                  <input
-                    value={rulesUrl}
-                    onChange={(e) => setRulesUrl(e.target.value)}
-                    placeholder="https://..."
-                  />
-                </label>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={allStagesRemote}
-                    onChange={(e) => setAllStagesRemote(e.target.checked)}
-                  />
-                  All stages verified remote (no travel)
-                </label>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={remotePayout}
-                    onChange={(e) => setRemotePayout(e.target.checked)}
-                  />
-                  Remote payout / delivery to PH verified
-                </label>
-                {status === "excluded" && (
-                  <label className="span-2">
-                    Exclusion Reason
-                    <input
-                      value={exclusionReason}
-                      onChange={(e) => setExclusionReason(e.target.value)}
-                      placeholder="Why this opportunity was excluded"
-                    />
-                  </label>
-                )}
-                <label className="span-2">
-                  Change Note (logged to history)
-                  <input
-                    value={changeReason}
-                    onChange={(e) => setChangeReason(e.target.value)}
-                    placeholder="e.g. Verified PH eligibility in Section 3 of official rules"
-                  />
-                </label>
-                <div className="span-2">
-                  <button type="submit" className="btn btn-primary" disabled={saving}>
-                    {saving ? "Saving..." : "Save Verification"}
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            {/* Evidence */}
-            <section className="panel">
-              <h3>Evidence ({evidence.length})</h3>
               {evidence.length === 0 ? (
-                <p className="muted">No evidence records yet.</p>
+                <p className="muted" style={{ margin: 0 }}>
+                  {devMode
+                    ? "No evidence records yet."
+                    : "No official rules notes attached yet."}
+                </p>
               ) : (
                 <ul className="evidence-list">
                   {evidence.map((ev) => (
                     <li key={ev.id}>
                       <div className="ev-top">
                         <strong>{ev.claim}</strong>
-                        <span className="badge badge-neutral">{ev.confidence}</span>
+                        {devMode && <span className="badge">{ev.confidence}</span>}
                       </div>
-                      {ev.evidence_text && <p className="muted">{ev.evidence_text}</p>}
+                      {ev.evidence_text && (
+                        <p className="muted" style={{ margin: "4px 0 0" }}>{ev.evidence_text}</p>
+                      )}
                       <div className="ev-meta">
-                        <a href={ev.source_url} target="_blank" rel="noreferrer">{ev.source_url}</a>
-                        <button
-                          type="button"
-                          className="link-danger"
-                          onClick={() => void handleDeleteEvidence(ev.id)}
-                        >
-                          Remove
-                        </button>
+                        <a href={ev.source_url} target="_blank" rel="noreferrer" className="muted">
+                          {devMode ? ev.source_url : "View source ↗"}
+                        </a>
+                        {devMode && (
+                          <button
+                            type="button"
+                            className="link-danger"
+                            onClick={() => void handleDeleteEvidence(ev.id)}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </div>
                     </li>
                   ))}
                 </ul>
               )}
 
-              <form className="form-grid compact-form" onSubmit={handleAddEvidence}>
-                <label className="span-2">
-                  Add Evidence Claim
-                  <input
-                    required
-                    value={evClaim}
-                    onChange={(e) => setEvClaim(e.target.value)}
-                    placeholder="e.g. Official rules state open worldwide with no entry fee"
-                  />
-                </label>
-                <label>
-                  Source URL
-                  <input
-                    required
-                    value={evUrl}
-                    onChange={(e) => setEvUrl(e.target.value)}
-                    placeholder="https://..."
-                  />
-                </label>
-                <label>
-                  Confidence
-                  <select
-                    value={evConfidence}
-                    onChange={(e) => setEvConfidence(e.target.value as EvidenceConfidence)}
-                  >
-                    {EVIDENCE_CONFIDENCE_VALUES.map((c) => (
-                      <option key={c} value={c}>{c}</option>
-                    ))}
-                  </select>
-                </label>
-                <label className="span-2">
-                  Quote / Excerpt (optional)
-                  <input
-                    value={evText}
-                    onChange={(e) => setEvText(e.target.value)}
-                    placeholder="Relevant excerpt from rules..."
-                  />
-                </label>
-                <div className="span-2">
-                  <button type="submit" className="btn btn-secondary" disabled={saving}>
-                    + Attach Evidence
-                  </button>
-                </div>
-              </form>
+              {devMode && (
+                <form className="form-grid compact-form" onSubmit={handleAddEvidence}>
+                  <label className="span-2">
+                    Add Evidence Claim
+                    <input
+                      required
+                      value={evClaim}
+                      onChange={(e) => setEvClaim(e.target.value)}
+                      placeholder="e.g. Official rules state open worldwide with no entry fee"
+                    />
+                  </label>
+                  <label>
+                    Source URL
+                    <input
+                      required
+                      value={evUrl}
+                      onChange={(e) => setEvUrl(e.target.value)}
+                      placeholder="https://..."
+                    />
+                  </label>
+                  <label>
+                    Confidence
+                    <select
+                      value={evConfidence}
+                      onChange={(e) => setEvConfidence(e.target.value as EvidenceConfidence)}
+                    >
+                      {EVIDENCE_CONFIDENCE_VALUES.map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="span-2">
+                    Quote / Excerpt (optional)
+                    <input
+                      value={evText}
+                      onChange={(e) => setEvText(e.target.value)}
+                      placeholder="Relevant excerpt from rules..."
+                    />
+                  </label>
+                  <div className="span-2">
+                    <button type="submit" className="btn btn-secondary" disabled={saving}>
+                      + Attach Evidence
+                    </button>
+                  </div>
+                </form>
+              )}
             </section>
 
-            {/* History */}
-            <section className="panel">
-              <h3>Monitoring History ({history.length})</h3>
-              <ul className="history-list">
-                {history.map((h) => (
-                  <li key={h.id}>
-                    <div>
-                      <strong>
-                        {h.previous_status ? `${h.previous_status} → ` : ""}
-                        {h.new_status}
-                      </strong>
-                      {h.change_reason && <span> — {h.change_reason}</span>}
+            {/* Developer Mode: Verification Editor & Monitoring History */}
+            {devMode && (
+              <>
+                <section className="panel">
+                  <div className="panel-head">
+                    <h3>Verification & Eligibility Controls</h3>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={saving}
+                      onClick={handleAutoVerify}
+                    >
+                      Re-run Auto Verify
+                    </button>
+                  </div>
+                  <form className="form-grid" onSubmit={handleSaveVerification}>
+                    <label>
+                      Entry Cost (blank = unknown, 0 = verified free)
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={entryCostInput}
+                        onChange={(e) => setEntryCostInput(e.target.value)}
+                        placeholder="Unknown"
+                      />
+                    </label>
+                    <label>
+                      Wagering / Deposit Required
+                      <select
+                        value={wageringState}
+                        onChange={(e) => setWageringState(e.target.value as "unknown" | "0" | "1")}
+                      >
+                        <option value="unknown">unknown</option>
+                        <option value="0">no (verified)</option>
+                        <option value="1">yes (excluded)</option>
+                      </select>
+                    </label>
+                    <label>
+                      Philippines Eligibility
+                      <select
+                        value={phEligibility}
+                        onChange={(e) => setPhEligibility(e.target.value as PhilippinesEligibility)}
+                      >
+                        {PHILIPPINES_ELIGIBILITY_VALUES.map((v) => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Remote Status
+                      <select
+                        value={remoteStatus}
+                        onChange={(e) => setRemoteStatus(e.target.value as RemoteStatus)}
+                      >
+                        {REMOTE_STATUS_VALUES.map((v) => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Verification Status
+                      <select
+                        value={status}
+                        onChange={(e) => setStatus(e.target.value as VerificationStatus)}
+                      >
+                        {VERIFICATION_STATUSES.map((v) => (
+                          <option key={v} value={v}>{v}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Payment Method
+                      <input
+                        value={paymentMethod}
+                        onChange={(e) => setPaymentMethod(e.target.value)}
+                        placeholder="e.g. Wire transfer, PayPal, Wise"
+                      />
+                    </label>
+                    <label className="span-2">
+                      Official Rules URL
+                      <input
+                        value={rulesUrl}
+                        onChange={(e) => setRulesUrl(e.target.value)}
+                        placeholder="https://..."
+                      />
+                    </label>
+                    <label className="checkbox-label">
+                      <input
+                        type="checkbox"
+                        checked={allStagesRemote}
+                        onChange={(e) => setAllStagesRemote(e.target.checked)}
+                      />
+                      All stages verified remote (no travel)
+                    </label>
+                    <label className="checkbox-label">
+                      <input
+                        type="checkbox"
+                        checked={remotePayout}
+                        onChange={(e) => setRemotePayout(e.target.checked)}
+                      />
+                      Remote payout / delivery verified
+                    </label>
+                    {status === "excluded" && (
+                      <label className="span-2">
+                        Exclusion Reason
+                        <input
+                          value={exclusionReason}
+                          onChange={(e) => setExclusionReason(e.target.value)}
+                          placeholder="Why this opportunity was excluded"
+                        />
+                      </label>
+                    )}
+                    <label className="span-2">
+                      Change Note (logged to history)
+                      <input
+                        value={changeReason}
+                        onChange={(e) => setChangeReason(e.target.value)}
+                        placeholder="e.g. Verified eligibility in Section 3 of official rules"
+                      />
+                    </label>
+                    <div className="span-2">
+                      <button type="submit" className="btn btn-primary" disabled={saving}>
+                        {saving ? "Saving..." : "Save Verification"}
+                      </button>
                     </div>
-                    <small className="muted">{new Date(h.changed_at).toLocaleString()}</small>
-                  </li>
-                ))}
-              </ul>
-            </section>
+                  </form>
+                </section>
+
+                <section className="panel">
+                  <div className="panel-head">
+                    <h3>Monitoring History ({history.length})</h3>
+                  </div>
+                  {history.length === 0 ? (
+                    <p className="muted" style={{ margin: 0 }}>No status transitions logged.</p>
+                  ) : (
+                    <ul className="history-list">
+                      {history.map((h) => (
+                        <li key={h.id}>
+                          <div>
+                            <strong>
+                              {h.previous_status ? `${h.previous_status} → ` : ""}
+                              {h.new_status}
+                            </strong>
+                            {h.change_reason && <span className="muted"> — {h.change_reason}</span>}
+                          </div>
+                          <small className="micro-note mono">
+                            {new Date(h.changed_at).toLocaleString()}
+                          </small>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </>
+            )}
+
+            {!devMode && (
+              <p className="micro-note" style={{ textAlign: "center", paddingTop: 4 }}>
+                Turn on Developer Mode in the top bar to inspect scoring weights, edit verification gates, or view audit history.
+              </p>
+            )}
           </div>
         )}
       </aside>

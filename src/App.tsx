@@ -13,41 +13,57 @@ import {
   type LegitimacyStatus,
   type Organiser,
   type RewardType,
-  type StatsSummary
+  type StatsSummary,
+  type VerificationStatus
 } from "./shared/types";
 import { SUPPORTED_REGIONS, type RegionOption } from "./shared/regions";
 
 type NavSection =
   | "overview"
-  | "explorer"
-  | "confirmed"
-  | "conditional"
-  | "excluded"
+  | "explore"
   | "deadlines"
   | "saved"
+  | "settings"
   | "organisers"
   | "sources"
-  | "history"
-  | "settings";
+  | "history";
+
+type ExploreStatusTab = "all" | "confirmed" | "review" | "excluded";
 
 const SAVED_STORAGE_KEY = "oi_saved_opportunity_ids_v1";
+const DEV_MODE_STORAGE_KEY = "oi_developer_mode_v1";
 
-const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
+const PRIMARY_NAV: Array<{ id: NavSection; label: string }> = [
   { id: "overview", label: "Overview" },
-  { id: "explorer", label: "Explorer" },
-  { id: "confirmed", label: "Confirmed" },
-  { id: "conditional", label: "Conditional" },
-  { id: "excluded", label: "Excluded" },
+  { id: "explore", label: "Explore" },
   { id: "deadlines", label: "Deadlines" },
   { id: "saved", label: "Saved" },
-  { id: "organisers", label: "Organisers" },
-  { id: "sources", label: "Sources" },
-  { id: "history", label: "History" },
   { id: "settings", label: "Settings" }
 ];
 
+const DEV_NAV: Array<{ id: NavSection; label: string }> = [
+  { id: "organisers", label: "Organisers" },
+  { id: "sources", label: "Sources" },
+  { id: "history", label: "History" }
+];
+
+const STATUS_LABELS: Record<VerificationStatus, string> = {
+  confirmed: "Confirmed",
+  conditional: "Needs review",
+  unverified: "Unverified",
+  excluded: "Excluded",
+  expired: "Expired"
+};
+
+function statusDotClass(status: VerificationStatus): string {
+  if (status === "confirmed") return "ok";
+  if (status === "conditional") return "warn";
+  if (status === "excluded" || status === "expired") return "danger";
+  return "";
+}
+
 function formatDeadline(iso: string | null): string {
-  if (!iso) return "No deadline listed";
+  if (!iso) return "Open / unlisted";
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return iso;
   const days = Math.ceil((ms - Date.now()) / (1000 * 60 * 60 * 24));
@@ -56,13 +72,33 @@ function formatDeadline(iso: string | null): string {
     day: "numeric",
     year: "numeric"
   });
-  if (days < 0) return `${dateStr} (ended)`;
-  if (days === 0) return `${dateStr} (today)`;
-  return `${dateStr} (${days}d left)`;
+  if (days < 0) return `${dateStr} · ended`;
+  if (days === 0) return `${dateStr} · today`;
+  return `${dateStr} · ${days}d left`;
+}
+
+function formatEntryCost(opp: EnrichedOpportunity): string {
+  if (opp.entry_cost_amount === null) return "Unverified";
+  if (opp.entry_cost_amount === 0) return "Free";
+  return `${opp.entry_cost_currency} ${opp.entry_cost_amount}`;
+}
+
+function formatPrize(opp: EnrichedOpportunity): string {
+  if (opp.prize_pool_amount === null) return "Not listed";
+  const cur = opp.prize_currency ? `${opp.prize_currency} ` : "";
+  return `${cur}${opp.prize_pool_amount.toLocaleString()}`;
 }
 
 export default function App() {
   const [section, setSection] = useState<NavSection>("overview");
+  const [devMode, setDevMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(DEV_MODE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
   const [loading, setLoading] = useState(true);
   const [runningDiscovery, setRunningDiscovery] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,11 +114,11 @@ export default function App() {
   const [supportedRegions, setSupportedRegions] = useState<RegionOption[]>(SUPPORTED_REGIONS);
   const [savingRegions, setSavingRegions] = useState(false);
 
-  // Explorer filters
+  // Explore filters
+  const [exploreTab, setExploreTab] = useState<ExploreStatusTab>("all");
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [freeOnly, setFreeOnly] = useState(true);
+  const [freeOnly, setFreeOnly] = useState(false);
   const [sortBy, setSortBy] = useState<"score" | "deadline">("score");
 
   // Selection & modals
@@ -99,7 +135,7 @@ export default function App() {
     }
   });
 
-  // Add Source form
+  // Add Source form (Dev Mode)
   const [srcName, setSrcName] = useState("");
   const [srcUrl, setSrcUrl] = useState("");
   const [srcType, setSrcType] = useState("rss");
@@ -114,6 +150,21 @@ export default function App() {
   const [newRewardType, setNewRewardType] = useState<RewardType>("cash");
   const [newDeadline, setNewDeadline] = useState("");
   const [newDesc, setNewDesc] = useState("");
+
+  const toggleDevMode = () => {
+    setDevMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(DEV_MODE_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      if (!next && (section === "organisers" || section === "sources" || section === "history")) {
+        setSection("overview");
+      }
+      return next;
+    });
+  };
 
   const toggleSave = (id: string) => {
     setSavedIds((prev) => {
@@ -186,7 +237,7 @@ export default function App() {
       setLastRun(run);
       await refreshAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Discovery run failed");
+      setError(err instanceof Error ? err.message : "Scan failed");
     } finally {
       setRunningDiscovery(false);
     }
@@ -243,17 +294,7 @@ export default function App() {
   const filteredOpportunities = useMemo(() => {
     let list = [...opportunities];
 
-    if (section === "confirmed") {
-      list = list.filter((o) => o.verification_status === "confirmed");
-    } else if (section === "conditional") {
-      list = list.filter(
-        (o) => o.verification_status === "conditional" || o.verification_status === "unverified"
-      );
-    } else if (section === "excluded") {
-      list = list.filter(
-        (o) => o.verification_status === "excluded" || o.verification_status === "expired"
-      );
-    } else if (section === "saved") {
+    if (section === "saved") {
       const set = new Set(savedIds);
       list = list.filter((o) => set.has(o.id));
     } else if (section === "deadlines") {
@@ -269,8 +310,18 @@ export default function App() {
             Date.parse(a.registration_deadline ?? "") - Date.parse(b.registration_deadline ?? "")
         );
       return list;
-    } else if (section === "explorer") {
-      if (statusFilter) list = list.filter((o) => o.verification_status === statusFilter);
+    } else if (section === "explore") {
+      if (exploreTab === "confirmed") {
+        list = list.filter((o) => o.verification_status === "confirmed");
+      } else if (exploreTab === "review") {
+        list = list.filter(
+          (o) => o.verification_status === "conditional" || o.verification_status === "unverified"
+        );
+      } else if (exploreTab === "excluded") {
+        list = list.filter(
+          (o) => o.verification_status === "excluded" || o.verification_status === "expired"
+        );
+      }
       if (categoryFilter) list = list.filter((o) => o.category === categoryFilter);
       if (freeOnly) {
         list = list.filter(
@@ -300,15 +351,20 @@ export default function App() {
     }
 
     return list;
-  }, [opportunities, section, statusFilter, categoryFilter, freeOnly, search, sortBy, savedIds]);
+  }, [opportunities, section, exploreTab, categoryFilter, freeOnly, search, sortBy, savedIds]);
+
+  const jumpToExplore = (tab: ExploreStatusTab, onlyFree = false) => {
+    setExploreTab(tab);
+    setFreeOnly(onlyFree);
+    setSection("explore");
+  };
 
   const renderOpportunityCards = (list: EnrichedOpportunity[], emptyText: string) => {
     if (loading) return <p className="muted">Loading opportunities...</p>;
     if (list.length === 0) {
       return (
         <div className="empty-state">
-          <div className="empty-icon">⌕</div>
-          <h3>No matching opportunities</h3>
+          <h3>Nothing here yet</h3>
           <p>{emptyText}</p>
         </div>
       );
@@ -325,68 +381,53 @@ export default function App() {
               onClick={() => setSelectedId(opp.id)}
             >
               <div className="opp-card-top">
-                <div className="badge-row">
-                  <span className={`badge badge-${opp.verification_status}`}>
-                    {opp.verification_status.toUpperCase()}
-                  </span>
-                  <span className="badge badge-neutral">
-                    {opp.category.replace(/_/g, " ")}
-                  </span>
+                <div className="opp-status-line">
+                  <span className={`status-dot ${statusDotClass(opp.verification_status)}`} />
+                  <span>{STATUS_LABELS[opp.verification_status]}</span>
+                  <span className="opp-category">· {opp.category.replace(/_/g, " ")}</span>
                 </div>
-                <div className="score-pill" title={opp.score.explanation}>
-                  {opp.score.total}<span>/100</span>
-                </div>
+                <span className="opp-score" title={devMode ? opp.score.explanation : undefined}>
+                  {opp.score.total}
+                </span>
               </div>
 
               <h3 className="opp-title">{opp.title}</h3>
-              {opp.description && (
-                <p className="opp-desc">
-                  {opp.description.length > 150
-                    ? `${opp.description.slice(0, 150)}...`
-                    : opp.description}
-                </p>
-              )}
+              {opp.description && <p className="opp-desc">{opp.description}</p>}
 
-              <div className="opp-meta">
-                <span>PH: <strong>{opp.philippines_eligibility}</strong></span>
-                <span>Remote: <strong>{opp.remote_status.replace(/_/g, " ")}</strong></span>
-                <span>
-                  Entry:{" "}
-                  <strong>
-                    {opp.entry_cost_amount === null
-                      ? "Unknown"
-                      : opp.entry_cost_amount === 0
-                        ? "₱0"
-                        : `${opp.entry_cost_currency} ${opp.entry_cost_amount}`}
-                  </strong>
-                </span>
-                {opp.prize_pool_amount !== null && (
-                  <span>
-                    Prize: <strong>{opp.prize_currency ?? ""} {opp.prize_pool_amount.toLocaleString()}</strong>
-                  </span>
-                )}
+              <div className="opp-facts">
+                <div className="fact-item">
+                  <span className="fact-label">Prize</span>
+                  <span className="fact-value">{formatPrize(opp)}</span>
+                </div>
+                <div className="fact-item">
+                  <span className="fact-label">Entry</span>
+                  <span className="fact-value">{formatEntryCost(opp)}</span>
+                </div>
               </div>
 
-              {opp.score.matchedSkills.length > 0 && (
-                <div className="skill-tags">
-                  {opp.score.matchedSkills.map((s) => (
-                    <span className="skill-tag" key={s}>{s}</span>
-                  ))}
+              {devMode && (
+                <div className="dev-meta-strip">
+                  <span>PH: <strong>{opp.philippines_eligibility}</strong></span>
+                  <span>Remote: <strong>{opp.remote_status}</strong></span>
+                  <span>Evidence: <strong>{opp.evidence_count}</strong></span>
                 </div>
               )}
 
               {opp.exclusion_reason && (
-                <p className="exclusion-note">Excluded: {opp.exclusion_reason}</p>
+                <p className="exclusion-note">
+                  {devMode ? `Excluded: ${opp.exclusion_reason}` : opp.exclusion_reason}
+                </p>
               )}
 
               <div className="opp-footer">
-                <small className="muted">{formatDeadline(opp.registration_deadline)}</small>
+                <small className="muted tabular">{formatDeadline(opp.registration_deadline)}</small>
                 <div className="opp-footer-actions" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
                     className={`icon-btn ${isSaved ? "saved" : ""}`}
                     onClick={() => toggleSave(opp.id)}
                     title={isSaved ? "Remove from Saved" : "Save opportunity"}
+                    aria-label={isSaved ? "Remove from Saved" : "Save opportunity"}
                   >
                     {isSaved ? "★" : "☆"}
                   </button>
@@ -395,7 +436,7 @@ export default function App() {
                     className="btn-link"
                     onClick={() => setSelectedId(opp.id)}
                   >
-                    Review & Verify →
+                    {devMode ? "Inspect →" : "Details →"}
                   </button>
                 </div>
               </div>
@@ -420,16 +461,35 @@ export default function App() {
           <span className="brand-mark">OI</span>
           <span>Opportunity Intelligence</span>
         </a>
+
         <div className="topbar-actions">
-          <span className={`status-pill ${health?.schemaReady ? "pill-ok" : ""}`}>
-            {health?.schemaReady ? "● D1 Connected" : "○ Checking DB"}
-          </span>
+          {devMode && (
+            <span className="status-pill">
+              <span className={`status-dot ${health?.schemaReady ? "ok" : ""}`} />
+              {health?.schemaReady ? "D1 Connected" : "Checking DB"}
+            </span>
+          )}
+
+          <button
+            type="button"
+            className={`dev-toggle ${devMode ? "active" : ""}`}
+            onClick={toggleDevMode}
+            role="switch"
+            aria-checked={devMode}
+            title="Show technical diagnostics, sources, and verification internals"
+          >
+            <span>Dev Mode</span>
+            <span className="toggle-track">
+              <span className="toggle-thumb" />
+            </span>
+          </button>
+
           <button
             type="button"
             className="btn btn-secondary"
             onClick={() => setShowAddOpp(true)}
           >
-            + Add Opportunity
+            + Add
           </button>
           <button
             type="button"
@@ -437,20 +497,15 @@ export default function App() {
             disabled={runningDiscovery}
             onClick={handleRunDiscovery}
           >
-            {runningDiscovery ? "Discovering..." : "Run Discovery"}
+            {runningDiscovery ? "Scanning..." : devMode ? "Run Discovery" : "Scan"}
           </button>
         </div>
       </header>
 
-      <nav className="nav-tabs" aria-label="Dashboard sections">
-        {NAV_ITEMS.map((item) => {
+      <nav className="nav-bar" aria-label="Dashboard sections">
+        {PRIMARY_NAV.map((item) => {
           let count: number | null = null;
-          if (item.id === "confirmed" && stats) count = stats.confirmed;
-          if (item.id === "conditional" && stats) count = stats.conditional + stats.unverified;
-          if (item.id === "excluded" && stats) count = stats.excluded + stats.expired;
-          if (item.id === "saved") count = savedIds.length;
-          if (item.id === "sources" && stats) count = stats.active_sources;
-
+          if (item.id === "saved" && savedIds.length > 0) count = savedIds.length;
           return (
             <button
               key={item.id}
@@ -463,15 +518,48 @@ export default function App() {
             </button>
           );
         })}
+
+        {devMode && (
+          <>
+            <span className="nav-divider" aria-hidden="true" />
+            <span className="nav-dev-tag">Dev</span>
+            {DEV_NAV.map((item) => {
+              let count: number | null = null;
+              if (item.id === "sources" && stats) count = stats.active_sources;
+              if (item.id === "organisers") count = organisers.length;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`nav-tab ${section === item.id ? "active" : ""}`}
+                  onClick={() => setSection(item.id)}
+                >
+                  {item.label}
+                  {count !== null && <span className="tab-count">{count}</span>}
+                </button>
+              );
+            })}
+          </>
+        )}
       </nav>
 
       {error && <div className="alert alert-error">{error}</div>}
 
       {lastRun && (
         <div className="alert alert-ok">
-          <strong>Discovery run completed:</strong> checked {lastRun.sourcesChecked} sources,
-          fetched {lastRun.totalFetched} items ({lastRun.totalCreated} new, {lastRun.totalUpdated} updated,{" "}
-          {lastRun.totalExcluded} excluded, {lastRun.expiredFlagged} expired).
+          {devMode ? (
+            <span>
+              <strong>Discovery complete:</strong> {lastRun.sourcesChecked} sources ·{" "}
+              {lastRun.totalFetched} fetched ({lastRun.totalCreated} new, {lastRun.totalUpdated}{" "}
+              updated, {lastRun.totalExcluded} excluded, {lastRun.expiredFlagged} expired).
+            </span>
+          ) : (
+            <span>
+              {lastRun.totalCreated > 0
+                ? `Scan complete — ${lastRun.totalCreated} new opportunities found.`
+                : "Scan complete — everything is up to date."}
+            </span>
+          )}
           <button type="button" className="btn-link" onClick={() => setLastRun(null)}>
             Dismiss
           </button>
@@ -480,142 +568,188 @@ export default function App() {
 
       {section === "overview" && (
         <>
-          <section className="hero compact-hero">
-            <p className="eyebrow">REMOTE OPPORTUNITY RADAR — PHILIPPINES</p>
-            <h1>
-              Find legitimate opportunities. <span>Make every entry count.</span>
-            </h1>
-            <div className="guardrails">
-              <span>✓ Philippines eligible</span>
-              <span>✓ Fully remote</span>
-              <span>✓ ₱0 entry budget</span>
-              <span>✓ No wagering</span>
-              <span>✓ Manual approval only</span>
-            </div>
+          <section className="hero">
+            <h1>Curated opportunities.</h1>
+            <p className="hero-sub">
+              Free, fully remote competitions verified for{" "}
+              <strong style={{ color: "var(--text)", fontWeight: 500 }}>
+                {targetCountries.join(", ")}
+              </strong>
+              . Manual participation only.
+            </p>
           </section>
 
-          <section className="stats" aria-label="Opportunity statistics">
-            <article className="stat-card" onClick={() => setSection("confirmed")}>
-              <p>Confirmed opportunities</p>
-              <strong>{stats?.confirmed ?? 0}</strong>
-              <span>Official rules & PH eligibility verified</span>
-            </article>
-            <article className="stat-card" onClick={() => setSection("conditional")}>
-              <p>Awaiting verification</p>
-              <strong>{(stats?.conditional ?? 0) + (stats?.unverified ?? 0)}</strong>
-              <span>Conditional ({stats?.conditional ?? 0}) · Unverified ({stats?.unverified ?? 0})</span>
-            </article>
-            <article className="stat-card" onClick={() => setSection("explorer")}>
-              <p>Free to enter</p>
-              <strong>{stats?.free_to_enter ?? 0}</strong>
-              <span>₱0 entry cost · no wagering</span>
-            </article>
-            <article className="stat-card" onClick={() => setSection("deadlines")}>
-              <p>Closing within 7 days</p>
-              <strong>{stats?.closing_soon ?? 0}</strong>
-              <span>Active sources: {stats?.active_sources ?? 0}</span>
-            </article>
+          <section className="metric-strip" aria-label="Opportunity summary">
+            <button
+              type="button"
+              className="metric-cell"
+              onClick={() => jumpToExplore("confirmed")}
+            >
+              <span className="metric-label">Confirmed</span>
+              <span className="metric-value">{stats?.confirmed ?? 0}</span>
+              <span className="metric-hint">Verified eligible & remote</span>
+            </button>
+            <button
+              type="button"
+              className="metric-cell"
+              onClick={() => jumpToExplore("review")}
+            >
+              <span className="metric-label">Needs review</span>
+              <span className="metric-value">
+                {(stats?.conditional ?? 0) + (stats?.unverified ?? 0)}
+              </span>
+              <span className="metric-hint">Awaiting rules confirmation</span>
+            </button>
+            <button
+              type="button"
+              className="metric-cell"
+              onClick={() => jumpToExplore("all", true)}
+            >
+              <span className="metric-label">Verified free</span>
+              <span className="metric-value">{stats?.free_to_enter ?? 0}</span>
+              <span className="metric-hint">₱0 entry · no wagering</span>
+            </button>
+            <button
+              type="button"
+              className="metric-cell"
+              onClick={() => setSection("deadlines")}
+            >
+              <span className="metric-label">Closing soon</span>
+              <span className="metric-value">{stats?.closing_soon ?? 0}</span>
+              <span className="metric-hint">Within the next 7 days</span>
+            </button>
           </section>
 
           <section className="workspace">
             <div className="section-heading">
               <div>
-                <p className="eyebrow">TOP RANKED BY SKILL & EVIDENCE SCORE</p>
                 <h2>Priority opportunities</h2>
+                <p className="section-sub">Ranked by skill alignment, prize quality, and verification.</p>
               </div>
-              <button type="button" className="btn btn-secondary" onClick={() => setSection("explorer")}>
-                Open full explorer →
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => jumpToExplore("all")}
+              >
+                View all →
               </button>
             </div>
             {renderOpportunityCards(
               opportunities
                 .filter((o) => o.verification_status !== "excluded" && o.verification_status !== "expired")
                 .slice(0, 6),
-              "Click 'Run Discovery' above or add an opportunity manually to begin."
+              "Click Scan above or add an opportunity manually to begin."
             )}
           </section>
         </>
       )}
 
-      {(section === "explorer" ||
-        section === "confirmed" ||
-        section === "conditional" ||
-        section === "excluded" ||
-        section === "deadlines" ||
-        section === "saved") && (
+      {(section === "explore" || section === "deadlines" || section === "saved") && (
         <section className="workspace">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">{section.toUpperCase()}</p>
               <h2>
-                {section === "explorer" && "Opportunity explorer"}
-                {section === "confirmed" && "Confirmed opportunities"}
-                {section === "conditional" && "Conditional & unverified queue"}
-                {section === "excluded" && "Excluded & expired opportunities"}
+                {section === "explore" && "Explore"}
                 {section === "deadlines" && "Upcoming deadlines"}
                 {section === "saved" && "Saved shortlist"}
               </h2>
+              <p className="section-sub tabular">
+                {filteredOpportunities.length}{" "}
+                {filteredOpportunities.length === 1 ? "opportunity" : "opportunities"}
+              </p>
             </div>
-            <span className="status-pill">{filteredOpportunities.length} shown</span>
           </div>
 
-          {section === "explorer" && (
-            <div className="filter-bar">
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search titles, descriptions, or skills (AI, AWS, TypeScript...)"
-              />
-              <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
-                <option value="">All categories</option>
-                {OPPORTUNITY_CATEGORIES.map((c) => (
-                  <option key={c} value={c}>{c.replace(/_/g, " ")}</option>
-                ))}
-              </select>
-              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-                <option value="">All statuses</option>
-                <option value="confirmed">Confirmed</option>
-                <option value="conditional">Conditional</option>
-                <option value="unverified">Unverified</option>
-                <option value="excluded">Excluded</option>
-                <option value="expired">Expired</option>
-              </select>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as "score" | "deadline")}
-              >
-                <option value="score">Sort: Highest score</option>
-                <option value="deadline">Sort: Soonest deadline</option>
-              </select>
-              <label className="checkbox-label">
+          {section === "explore" && (
+            <div className="controls-stack">
+              <div className="segmented" role="tablist" aria-label="Verification status filter">
+                <button
+                  type="button"
+                  className={`segmented-btn ${exploreTab === "all" ? "active" : ""}`}
+                  onClick={() => setExploreTab("all")}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${exploreTab === "confirmed" ? "active" : ""}`}
+                  onClick={() => setExploreTab("confirmed")}
+                >
+                  Confirmed {stats ? <span className="tab-count">{stats.confirmed}</span> : null}
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${exploreTab === "review" ? "active" : ""}`}
+                  onClick={() => setExploreTab("review")}
+                >
+                  Needs review{" "}
+                  {stats ? (
+                    <span className="tab-count">{stats.conditional + stats.unverified}</span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${exploreTab === "excluded" ? "active" : ""}`}
+                  onClick={() => setExploreTab("excluded")}
+                >
+                  Excluded{" "}
+                  {stats ? (
+                    <span className="tab-count">{stats.excluded + stats.expired}</span>
+                  ) : null}
+                </button>
+              </div>
+
+              <div className="filter-bar">
                 <input
-                  type="checkbox"
-                  checked={freeOnly}
-                  onChange={(e) => setFreeOnly(e.target.checked)}
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search competitions or skills..."
                 />
-                Free only
-              </label>
+                <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+                  <option value="">All categories</option>
+                  {OPPORTUNITY_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c.replace(/_/g, " ")}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as "score" | "deadline")}
+                >
+                  <option value="score">Highest score</option>
+                  <option value="deadline">Soonest deadline</option>
+                </select>
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={freeOnly}
+                    onChange={(e) => setFreeOnly(e.target.checked)}
+                  />
+                  Verified free
+                </label>
+              </div>
             </div>
           )}
 
           {renderOpportunityCards(
             filteredOpportunities,
-            section === "confirmed"
-              ? "No opportunities have passed every confirmation gate yet. Review items in Conditional and attach official rules evidence to promote them."
-              : section === "saved"
-                ? "Click the star (☆) on any opportunity to shortlist it for manual entry."
-                : "No opportunities match this view."
+            section === "saved"
+              ? "Click the star on any opportunity to keep a personal shortlist."
+              : exploreTab === "confirmed"
+                ? "No opportunities have passed every verification gate yet."
+                : "No opportunities match your current filters."
           )}
         </section>
       )}
 
-      {section === "organisers" && (
+      {devMode && section === "organisers" && (
         <section className="workspace">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">LEGITIMACY TRACKING</p>
-              <h2>Organisers ({organisers.length})</h2>
+              <h2>Organisers</h2>
+              <p className="section-sub">Legitimacy tracking and manual overrides ({organisers.length})</p>
             </div>
           </div>
           {organisers.length === 0 ? (
@@ -640,7 +774,7 @@ export default function App() {
                       <td><strong>{org.name}</strong></td>
                       <td>
                         {org.website_url ? (
-                          <a href={org.website_url} target="_blank" rel="noreferrer">
+                          <a href={org.website_url} target="_blank" rel="noreferrer" className="muted">
                             {org.website_url}
                           </a>
                         ) : (
@@ -672,12 +806,12 @@ export default function App() {
         </section>
       )}
 
-      {section === "sources" && (
+      {devMode && section === "sources" && (
         <section className="workspace">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">AUTOMATED DISCOVERY FEEDS</p>
-              <h2>Discovery sources ({sources.length})</h2>
+              <h2>Discovery sources</h2>
+              <p className="section-sub">Automated RSS, GitHub API, and Devpost feeds ({sources.length})</p>
             </div>
             <button
               type="button"
@@ -717,7 +851,7 @@ export default function App() {
               />
             </label>
             <div className="span-2">
-              <button type="submit" className="btn btn-secondary">+ Add Discovery Source</button>
+              <button type="submit" className="btn btn-secondary">+ Add Source</button>
             </div>
           </form>
 
@@ -728,7 +862,7 @@ export default function App() {
                   <th>Source</th>
                   <th>Type</th>
                   <th>Last Status</th>
-                  <th>Enabled</th>
+                  <th>State</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -737,9 +871,9 @@ export default function App() {
                   <tr key={src.id}>
                     <td>
                       <strong>{src.name}</strong>
-                      <div className="micro-note">{src.source_url}</div>
+                      <div className="micro-note mono">{src.source_url}</div>
                     </td>
-                    <td><span className="badge badge-neutral">{src.source_type}</span></td>
+                    <td><span className="badge mono">{src.source_type}</span></td>
                     <td>
                       <span className={src.last_status?.startsWith("error") ? "text-warn" : "muted"}>
                         {src.last_status ?? "Never checked"}
@@ -777,17 +911,17 @@ export default function App() {
         </section>
       )}
 
-      {section === "history" && (
+      {devMode && section === "history" && (
         <section className="workspace">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">AUDIT TRAIL</p>
-              <h2>Monitoring history ({history.length})</h2>
+              <h2>Monitoring history</h2>
+              <p className="section-sub">Audit log of automated and manual status changes ({history.length})</p>
             </div>
           </div>
           {history.length === 0 ? (
             <div className="empty-state">
-              <h3>No monitoring events yet</h3>
+              <h3>No events yet</h3>
               <p>Status changes from discovery runs and manual verification appear here.</p>
             </div>
           ) : (
@@ -802,14 +936,14 @@ export default function App() {
                     >
                       {h.opportunity_title}
                     </button>{" "}
-                    —{" "}
+                    <span className="muted">—</span>{" "}
                     <strong>
                       {h.previous_status ? `${h.previous_status} → ` : ""}
                       {h.new_status}
                     </strong>
                     {h.change_reason && <span className="muted"> ({h.change_reason})</span>}
                   </div>
-                  <small className="muted">{new Date(h.changed_at).toLocaleString()}</small>
+                  <small className="micro-note mono">{new Date(h.changed_at).toLocaleString()}</small>
                 </li>
               ))}
             </ul>
@@ -821,62 +955,88 @@ export default function App() {
         <section className="workspace">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">GUARDRAILS & SYSTEM HEALTH</p>
-              <h2>Platform settings</h2>
+              <h2>Settings</h2>
+              <p className="section-sub">Eligibility regions and workspace preferences.</p>
             </div>
           </div>
 
-          <div className="panel">
-            <div className="panel-head">
-              <h3>Target Countries / Regions ({targetCountries.join(", ")})</h3>
-              <span className="muted">
-                {savingRegions ? "Saving..." : "Click to toggle one or more countries"}
-              </span>
+          <div className="settings-stack">
+            <div className="panel">
+              <div className="panel-head">
+                <h3>Target regions</h3>
+                <span className="muted">
+                  {savingRegions ? "Saving..." : targetCountries.join(", ")}
+                </span>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                Opportunities are verified and ranked against your selected countries.
+              </p>
+              <div className="region-chips">
+                {supportedRegions.map((region) => {
+                  const active = targetCountries.includes(region.code);
+                  return (
+                    <button
+                      key={region.code}
+                      type="button"
+                      disabled={savingRegions}
+                      className={`region-chip ${active ? "active" : ""}`}
+                      onClick={() => void handleToggleCountry(region.code)}
+                    >
+                      {region.name} ({region.code})
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <p className="muted">
-              Opportunities are verified and scored against your selected regions. Keep at least one region active.
-            </p>
-            <div className="region-chips">
-              {supportedRegions.map((region) => {
-                const active = targetCountries.includes(region.code);
-                return (
-                  <button
-                    key={region.code}
-                    type="button"
-                    disabled={savingRegions}
-                    className={`region-chip ${active ? "active" : ""}`}
-                    onClick={() => void handleToggleCountry(region.code)}
-                  >
-                    {active ? "✓ " : ""}{region.name} ({region.code})
-                  </button>
-                );
-              })}
-            </div>
-          </div>
 
-          <div className="settings-grid">
             <div className="panel">
-              <h3>Non-Negotiable Eligibility Constraints</h3>
+              <div className="settings-row">
+                <div>
+                  <h3>Developer Mode</h3>
+                  <p className="micro-note">
+                    Show Cloudflare D1 diagnostics, discovery sources, organisers, audit history, and manual verification controls.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={`switch-btn ${devMode ? "active" : ""}`}
+                  onClick={toggleDevMode}
+                  role="switch"
+                  aria-checked={devMode}
+                  aria-label="Toggle Developer Mode"
+                >
+                  <span className="toggle-track">
+                    <span className="toggle-thumb" />
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div className="panel">
+              <h3 style={{ marginBottom: 12 }}>Eligibility guardrails</h3>
               <ul className="settings-list">
-                <li><strong>Target Regions:</strong> {targetCountries.join(", ")}</li>
-                <li><strong>Currency & Budget:</strong> PHP (₱0 entry budget)</li>
-                <li><strong>Participation:</strong> Fully remote / online at every stage</li>
-                <li><strong>Hard Exclusions:</strong> Physical attendance, travel, deposits, wagering, subscriptions</li>
-                <li><strong>Automation Boundary:</strong> Automated discovery & verification only — manual approval required for participation</li>
-                <li><strong>Daily Cron Schedule:</strong> 01:00 UTC (09:00 PHT) via Cloudflare Cron Triggers</li>
+                <li><span>Target regions</span><strong>{targetCountries.join(", ")}</strong></li>
+                <li><span>Entry budget</span><strong>₱0 (free entry only)</strong></li>
+                <li><span>Participation</span><strong>Fully remote at every stage</strong></li>
+                <li><span>Exclusions</span><strong>Physical travel, deposits, wagering</strong></li>
+                <li><span>Participation mode</span><strong>Manual approval only</strong></li>
               </ul>
             </div>
-            <div className="panel">
-              <h3>Cloudflare D1 & Worker Diagnostics</h3>
-              <ul className="settings-list">
-                <li><strong>Status:</strong> {health?.status ?? "unknown"}</li>
-                <li><strong>Database Configured:</strong> {String(health?.databaseConfigured ?? false)}</li>
-                <li><strong>Database Reachable:</strong> {String(health?.databaseReachable ?? false)}</li>
-                <li><strong>Schema Ready:</strong> {String(health?.schemaReady ?? false)}</li>
-                <li><strong>Total Opportunities:</strong> {stats?.total_opportunities ?? 0}</li>
-                <li><strong>Total Evidence Records:</strong> {stats?.total_evidence ?? 0}</li>
-              </ul>
-            </div>
+
+            {devMode && (
+              <div className="panel">
+                <h3 style={{ marginBottom: 12 }}>System & D1 diagnostics</h3>
+                <ul className="settings-list mono">
+                  <li><span>Worker status</span><strong>{health?.status ?? "unknown"}</strong></li>
+                  <li><span>Database configured</span><strong>{String(health?.databaseConfigured ?? false)}</strong></li>
+                  <li><span>Database reachable</span><strong>{String(health?.databaseReachable ?? false)}</strong></li>
+                  <li><span>Schema ready</span><strong>{String(health?.schemaReady ?? false)}</strong></li>
+                  <li><span>Opportunities stored</span><strong>{stats?.total_opportunities ?? 0}</strong></li>
+                  <li><span>Evidence records</span><strong>{stats?.total_evidence ?? 0}</strong></li>
+                  <li><span>Daily cron</span><strong>01:00 UTC (09:00 PHT)</strong></li>
+                </ul>
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -886,11 +1046,16 @@ export default function App() {
           <aside className="drawer modal-compact" onClick={(e) => e.stopPropagation()}>
             <div className="drawer-header">
               <div>
-                <p className="eyebrow">MANUAL TRACKING</p>
                 <h2>Add opportunity</h2>
+                <p className="section-sub">Track an opportunity manually for verification.</p>
               </div>
-              <button type="button" className="btn btn-secondary" onClick={() => setShowAddOpp(false)}>
-                Close
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setShowAddOpp(false)}
+                aria-label="Close"
+              >
+                ✕
               </button>
             </div>
             <form className="form-grid" onSubmit={handleAddOpportunity}>
@@ -977,6 +1142,7 @@ export default function App() {
         <OpportunityDrawer
           opportunityId={selectedId}
           isSaved={savedIds.includes(selectedId)}
+          devMode={devMode}
           onToggleSave={toggleSave}
           onClose={() => setSelectedId(null)}
           onUpdated={() => void refreshAll()}
@@ -985,7 +1151,18 @@ export default function App() {
 
       <footer>
         <span>Opportunity Intelligence</span>
-        <span>Evidence first. ₱0 budget. No wagering. Remote Philippines participation only.</span>
+        <nav className="footer-socials" aria-label="Social links">
+          <a href="https://x.com/csmsbrk" target="_blank" rel="noreferrer">
+            X
+          </a>
+          <a href="https://www.youtube.com/@csmsbrk" target="_blank" rel="noreferrer">
+            YouTube
+          </a>
+          <a href="https://github.com/csmsbrk" target="_blank" rel="noreferrer">
+            GitHub
+          </a>
+        </nav>
+        <span>Free · Remote · Manual approval only</span>
       </footer>
     </main>
   );
